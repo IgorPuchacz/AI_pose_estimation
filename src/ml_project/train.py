@@ -103,8 +103,10 @@ def evaluate(
 def run_experiment(
     config: TrainConfig,
     datasets: dict[str, torch.Tensor] | None = None,
-) -> dict[str, float]:
-    """Execute end-to-end training (with step caching) and return summary metrics."""
+    *,
+    return_details: bool = False,
+) -> dict[str, Any]:
+    """Execute end-to-end training (with step caching) and return summary metrics or full details."""
     prepared = datasets if datasets is not None else prepare_datasets(config)
 
     def _compute_train() -> dict[str, Any]:
@@ -165,4 +167,10 @@ def run_experiment(
         {"model_state_dict": payload["model_state_dict"], "config": config.to_dict()},
         ckpt_path,
     )
+    if return_details:
+        return {
+            "metrics": payload["metrics"],
+            "history": payload["history"],
+            "checkpoint_path": str(ckpt_path),
+        }
     return payload["metrics"]

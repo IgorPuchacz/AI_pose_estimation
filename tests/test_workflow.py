@@ -17,8 +17,10 @@ if str(SRC) not in sys.path:
 from ml_project.cache import cached_step, clear_cache, compute_cache_key  # noqa: E402
 from ml_project.config import TrainConfig  # noqa: E402
 from ml_project.utils import ensure_dir, get_device_info, is_colab, set_seed  # noqa: E402
+from ml_project.viz import format_config_summary, format_device_summary, summarize_results  # noqa: E402
 
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
+MATPLOTLIB_AVAILABLE = importlib.util.find_spec("matplotlib") is not None
 
 
 class _FakeRemoteCache:
@@ -83,6 +85,22 @@ class TestConfigAndUtils(unittest.TestCase):
             if cell["cell_type"] == "code":
                 self.assertEqual(cell["outputs"], [])
                 self.assertIsNone(cell["execution_count"])
+
+    def test_text_summaries_render_cleanly(self) -> None:
+        cfg = TrainConfig(epochs=3, hidden_dim=32)
+        dev_summary = format_device_summary(get_device_info())
+        cfg_summary = format_config_summary(cfg)
+        self.assertIn("Runtime Environment", dev_summary)
+        self.assertIn("3 epochs", cfg_summary)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            res_summary = summarize_results(
+                {"final_train_loss": 0.25, "final_val_loss": 0.3, "best_val_accuracy": 0.9},
+                checkpoint_path="outputs/checkpoints/model_last.pt",
+            )
+        self.assertIn("90.00%", res_summary)
+        self.assertIn("model_last.pt", buf.getvalue())
 
 
 class TestStepCache(unittest.TestCase):
@@ -203,6 +221,50 @@ class TestTrainingPipeline(unittest.TestCase):
             self.assertEqual(metrics1, metrics2)
             self.assertIn("HIT (local)", output)
             self.assertIn("[Epoch 02/02]", output)
+
+            details = run_experiment(cfg, datasets=datasets, return_details=True)
+            self.assertEqual(details["metrics"], metrics1)
+            self.assertEqual(len(details["history"]), 2)
+            self.assertTrue(Path(details["checkpoint_path"]).exists())
+
+    def test_dataset_model_summaries_and_plots(self) -> None:
+        from ml_project import build_model, prepare_datasets, run_experiment, summarize_datasets, summarize_model
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = TrainConfig(
+                num_samples=48,
+                input_dim=6,
+                hidden_dim=12,
+                num_classes=3,
+                batch_size=16,
+                epochs=2,
+                checkpoint_dir=str(Path(tmpdir) / "ckpt"),
+                cache_dir=str(Path(tmpdir) / ".cache"),
+            )
+            datasets = prepare_datasets(cfg)
+            model = build_model(cfg)
+            details = run_experiment(cfg, datasets=datasets, return_details=True)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                ds_summary = summarize_datasets(datasets)
+                model_summary = summarize_model(model)
+            self.assertIn("Train split", ds_summary)
+            self.assertIn("SimpleMLP", model_summary)
+
+            if MATPLOTLIB_AVAILABLE:
+                import matplotlib
+
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+                from ml_project import plot_dataset_overview, plot_training_curves
+
+                fig_ds = plot_dataset_overview(datasets, show=False)
+                fig_tr = plot_training_curves(details["history"], show=False)
+                self.assertEqual(len(fig_ds.axes), 2)
+                self.assertEqual(len(fig_tr.axes), 2)
+                plt.close(fig_ds)
+                plt.close(fig_tr)
 
 
 if __name__ == "__main__":
