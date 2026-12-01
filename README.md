@@ -1,12 +1,12 @@
-# Colab Team Workflow Template
+# Human Pose Estimation on the Penn Action Dataset
 
-Szablon projektu ML/DL do pracy zespołowej i pracy z agentem AI:
-- **`notebooks/01_orchestrator.ipynb`** — cienki orkiestrator uruchamiany na Google Colab (GPU) lub lokalnie.
-- **`src/ml_project/`** — właściwa logika podzielona na małe, testowalne moduły `.py`.
-- **`tests/`** — testy jednostkowe do szybkiej weryfikacji lokalnej przed wrzuceniem zmian na GPU.
-- **`AGENTS.md`** — zasady dla agentów AI pracujących nad repozytorium.
+Modular **thin-notebook / `src/`-package** setup for 2D human pose estimation on Google Colab (GPU) or locally:
+- **`notebooks/01_orchestrator.ipynb`** — single readable orchestrator notebook covering data setup, quality checks, baseline, and Experiments 0–6.
+- **`src/ml_project/`** — all dataset, model, training, diagnostic, and plotting code split into small, testable Python modules.
+- **`tests/test_workflow.py`** — fast local unit tests (runnable without a GPU).
+- **`AGENTS.md`** — conventions for AI coding agents working on this repo.
 
-## Struktura projektu
+## Project Structure
 
 ```text
 colab-team-workflow/
@@ -14,38 +14,39 @@ colab-team-workflow/
 ├── pyproject.toml
 ├── README.md
 ├── notebooks/
-│   └── 01_orchestrator.ipynb   # Cienki orkiestrator
+│   └── 01_orchestrator.ipynb   # Thin readable orchestrator (21 cells)
 ├── src/
 │   └── ml_project/
-│       ├── __init__.py
-│       ├── cache.py            # Cache kroków (.cache/ + opcjonalny GitHub Releases)
-│       ├── config.py           # Konfiguracja eksperymentu
-│       ├── data.py             # Dane i DataLoadery
-│       ├── model.py            # Architektura modelu
-│       ├── train.py            # Pętla treningowa i ewaluacja
-│       └── utils.py            # Wykrywanie GPU/Colab, seed, ścieżki
+│       ├── __init__.py         # Public API exports
+│       ├── cache.py            # Step cache (.cache/ + optional GitHub Releases)
+│       ├── config.py           # DatasetConfig, ModelConfig, AugmentConfig, TrainConfig
+│       ├── data.py             # Penn Action dataset, Gaussian heatmaps, AugPoseDataset
+│       ├── diagnostics.py      # Label/split audits + activation & gradient flow hooks
+│       ├── model.py            # ToyUNet, DeepUNet, weight initialization
+│       ├── train.py            # Masked MSE, PCK, EarlyStopping, ExperimentTracker, range_test
+│       ├── utils.py            # GPU/Colab detection, seeding, Drive dataset extraction
+│       └── viz.py              # Formatted summaries and matplotlib plots
 └── tests/
-    └── test_workflow.py        # Lokalne testy jednostkowe
+    └── test_workflow.py        # Local unit tests
 ```
 
-## Szybki start lokalnie
+## Quick Start
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Uruchom testy lokalnie
-pytest
+# Run unit tests locally
+python -m unittest discover -s tests
 
-# (Zalecane w zespole) Automatyczne czyszczenie outputów .ipynb przed commitem
+# (Recommended) Automatically strip notebook outputs before git commits
 nbstripout --install
 ```
 
-## Praca w zespole (GitHub + AI Agent + Colab)
+## Team Workflow (GitHub + Colab)
 
-1. Każda osoba pracuje lokalnie na swoim branchu (`feature/nowy-model`, `fix/dataloader`) z agentem AI, modyfikując pliki w `src/ml_project/`.
-2. Notebook `notebooks/01_orchestrator.ipynb` zmienia się rzadko (minimalizuje konflikty merge w JSON-ie notebooka).
-3. Na Google Colab otwierasz notebook z GitHuba (`colab.research.google.com`), podajesz branch w pierwszej komórce, a Colab pobiera najnowszy kod z `src/` i uruchamia go na GPU.
-4. Droższe kroki (`prepare_datasets`, `train_model`) automatycznie zapisują wyniki w lokalnym `.cache/` po hashu konfiguracji i kodu (opcjonalnie można włączyć współdzielenie przez GitHub Releases bez Google Drive).
-5. Aby oddać/udostępnić raport z wynikami, po uruchomieniu notebooka w Colabie pobierz gotowy plik przez **File → Download → Download .ipynb** (lub PDF) — GitHub nadal trzyma czystą wersję bez outputów.
+1. Edit Python modules in `src/ml_project/` on a feature branch and verify locally with tests.
+2. Open `notebooks/01_orchestrator.ipynb` in Google Colab, set `BRANCH` in Cell 1, and run on GPU.
+3. Finished experiment runs are saved automatically by `ExperimentTracker` (`<name>_s<seed>.json`, `.pt`, and `experiment_log.csv`), so re-running reloads completed experiments from disk.
+4. Export reports via **File → Download → Download .ipynb** (or PDF) while keeping the committed notebook output-free.

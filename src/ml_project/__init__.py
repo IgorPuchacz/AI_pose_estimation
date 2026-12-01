@@ -1,53 +1,84 @@
-"""Modular ML project package orchestrated from notebooks."""
+"""Modular Penn Action 2D Human Pose Estimation package orchestrated from thin notebooks."""
 
 from ml_project.cache import clear_cache
-from ml_project.config import TrainConfig
-from ml_project.utils import get_device_info, is_colab, set_seed
+from ml_project.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig
+from ml_project.utils import (
+    ensure_dir,
+    get_device_info,
+    is_colab,
+    mount_google_drive,
+    prepare_penn_action_dataset,
+    resolve_run_dir,
+    set_seed,
+)
 from ml_project.viz import (
-    format_config_summary,
+    denormalise,
+    format_dataset_summary,
     format_device_summary,
-    plot_dataset_overview,
-    plot_training_curves,
-    summarize_datasets,
-    summarize_model,
-    summarize_results,
+    format_eval_summary,
+    format_meta_batch_summary,
+    format_multiseed_summary,
+    plot_annotated_frame_and_heatmaps,
+    plot_augmentation_comparison,
+    plot_augmentation_samples,
+    plot_cosine_comparison,
+    plot_frame_alignment,
+    plot_image_size_distribution,
+    plot_joint_visibility,
+    plot_lr_sweep,
+    plot_network_diagnostics,
+    plot_pose_samples,
+    plot_range_tests,
+    plot_run,
+    plot_warmup_rescue,
 )
 
 __all__ = [
+    "AugmentConfig",
+    "DatasetConfig",
+    "ModelConfig",
     "TrainConfig",
     "build_model",
     "clear_cache",
-    "format_config_summary",
+    "denormalise",
+    "ensure_dir",
+    "format_dataset_summary",
     "format_device_summary",
+    "format_eval_summary",
+    "format_meta_batch_summary",
+    "format_multiseed_summary",
     "get_device_info",
     "is_colab",
-    "plot_dataset_overview",
-    "plot_training_curves",
-    "prepare_datasets",
-    "run_experiment",
+    "mount_google_drive",
+    "plot_annotated_frame_and_heatmaps",
+    "plot_augmentation_comparison",
+    "plot_augmentation_samples",
+    "plot_cosine_comparison",
+    "plot_frame_alignment",
+    "plot_image_size_distribution",
+    "plot_joint_visibility",
+    "plot_lr_sweep",
+    "plot_network_diagnostics",
+    "plot_pose_samples",
+    "plot_range_tests",
+    "plot_run",
+    "plot_warmup_rescue",
+    "prepare_penn_action_data",
+    "prepare_penn_action_dataset",
+    "resolve_run_dir",
     "set_seed",
-    "summarize_datasets",
-    "summarize_model",
-    "summarize_results",
 ]
 
 
-def build_model(config: TrainConfig):
+def build_model(config: ModelConfig | None = None, **kwargs):
     """Lazily import model builder so lightweight helpers work without torch."""
     from ml_project.model import build_model as _build_model
 
-    return _build_model(config)
+    return _build_model(config, **kwargs)
 
 
-def prepare_datasets(config: TrainConfig):
-    """Lazily import data pipeline so lightweight helpers work without torch."""
-    from ml_project.data import prepare_datasets as _prepare_datasets
+def prepare_penn_action_data(config: DatasetConfig | None = None, **kwargs):
+    """Lazily import Penn Action data pipeline so lightweight helpers work without torch."""
+    from ml_project.data import prepare_penn_action_data as _prepare_penn_action_data
 
-    return _prepare_datasets(config)
-
-
-def run_experiment(config: TrainConfig, datasets=None, *, return_details: bool = False) -> dict:
-    """Lazily import training entrypoint so lightweight helpers work without torch."""
-    from ml_project.train import run_experiment as _run_experiment
-
-    return _run_experiment(config, datasets=datasets, return_details=return_details)
+    return _prepare_penn_action_data(config, **kwargs)

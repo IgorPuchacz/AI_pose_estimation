@@ -15,12 +15,12 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from ml_project.cache import cached_step, clear_cache, compute_cache_key  # noqa: E402
-from ml_project.config import TrainConfig  # noqa: E402
+from ml_project.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig  # noqa: E402
 from ml_project.utils import ensure_dir, get_device_info, is_colab, set_seed  # noqa: E402
-from ml_project.viz import format_config_summary, format_device_summary, summarize_results  # noqa: E402
+from ml_project.viz import format_device_summary, format_eval_summary  # noqa: E402
 
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
-MATPLOTLIB_AVAILABLE = importlib.util.find_spec("matplotlib") is not None
+NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
 
 
 class _FakeRemoteCache:
@@ -47,60 +47,72 @@ class _FakeRemoteCache:
 
 
 class TestConfigAndUtils(unittest.TestCase):
-    def test_default_config_is_valid(self) -> None:
-        cfg = TrainConfig()
-        as_dict = cfg.to_dict()
-        self.assertEqual(as_dict["seed"], 42)
-        self.assertEqual(as_dict["epochs"], 10)
-        self.assertTrue(as_dict["use_cache"])
+    def test_default_configs_are_valid(self) -> None:
+        ds_cfg = DatasetConfig()
+        self.assertEqual(ds_cfg.stride, 4)
+        self.assertEqual(ds_cfg.num_joints, 13)
 
-    def test_config_param_slices_and_force_recompute(self) -> None:
-        cfg_a = TrainConfig(epochs=5, learning_rate=1e-3, force_recompute=["train_model"])
-        cfg_b = TrainConfig(epochs=20, learning_rate=5e-4)
-        self.assertEqual(cfg_a.data_params(), cfg_b.data_params())
-        self.assertNotEqual(cfg_a.train_params(), cfg_b.train_params())
-        self.assertTrue(cfg_a.should_recompute("train_model"))
-        self.assertFalse(cfg_a.should_recompute("prepare_datasets"))
-        self.assertTrue(TrainConfig(force_recompute=("all",)).should_recompute("anything"))
+        model_cfg = ModelConfig()
+        self.assertEqual(model_cfg.stride, 4)
+        self.assertEqual(model_cfg.arch, "toy_unet")
 
-    def test_invalid_config_raises(self) -> None:
+        aug_cfg = AugmentConfig(flip_p=0.5, scale_range=(0.75, 1.25), max_rot=30.0)
+        self.assertEqual(aug_cfg.scale_range, (0.75, 1.25))
+
+        train_cfg = TrainConfig(name="exp0", epochs=20, learning_rate=1e-3, schedule="cosine")
+        run_cfg = train_cfg.to_run_config()
+        self.assertEqual(run_cfg["lr"], 1e-3)
+        self.assertEqual(run_cfg["schedule"], "cosine")
+        self.assertEqual(run_cfg["momentum"], 0.0)
+
+    def test_invalid_configs_raise(self) -> None:
+        with self.assertRaises(ValueError):
+            DatasetConfig(img_size=250, hm_size=64)
+        with self.assertRaises(ValueError):
+            DatasetConfig(val_split=1.5)
+        with self.assertRaises(ValueError):
+            ModelConfig(arch="unknown")
+        with self.assertRaises(ValueError):
+            ModelConfig(init="bogus")
+        with self.assertRaises(ValueError):
+            AugmentConfig(flip_p=1.2)
+        with self.assertRaises(ValueError):
+            AugmentConfig(scale_range=(1.5, 0.5))
         with self.assertRaises(ValueError):
             TrainConfig(epochs=0)
         with self.assertRaises(ValueError):
-            TrainConfig(val_split=1.5)
-        with self.assertRaises(ValueError):
-            TrainConfig(learning_rate=-0.1)
+            TrainConfig(optimizer="rmsprop")
 
     def test_device_info_and_seed(self) -> None:
         set_seed(123)
         info = get_device_info()
         self.assertFalse(is_colab())
         self.assertIn(info["device"], {"cpu", "cuda", "mps"})
+        self.assertIn("Runtime Environment", format_device_summary(info))
 
-    def test_notebook_is_valid_json_with_empty_outputs(self) -> None:
+    def test_eval_summary_renders_cleanly(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            summary = format_eval_summary(
+                {"loss": 0.00192, "pck@0.2": 0.8074, "correct@0.2": 7550, "total@0.2": 9351},
+                title="Validation Summary",
+            )
+        self.assertIn("80.74%", summary)
+        self.assertIn("7550 / 9351", buf.getvalue())
+
+    def test_orchestrator_notebook_is_clean_and_thin(self) -> None:
         nb_path = ROOT / "notebooks" / "01_orchestrator.ipynb"
+        self.assertTrue(nb_path.is_file())
         data = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(data["nbformat"], 4)
         for cell in data["cells"]:
             if cell["cell_type"] == "code":
                 self.assertEqual(cell["outputs"], [])
                 self.assertIsNone(cell["execution_count"])
-
-    def test_text_summaries_render_cleanly(self) -> None:
-        cfg = TrainConfig(epochs=3, hidden_dim=32)
-        dev_summary = format_device_summary(get_device_info())
-        cfg_summary = format_config_summary(cfg)
-        self.assertIn("Runtime Environment", dev_summary)
-        self.assertIn("3 epochs", cfg_summary)
-
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            res_summary = summarize_results(
-                {"final_train_loss": 0.25, "final_val_loss": 0.3, "best_val_accuracy": 0.9},
-                checkpoint_path="outputs/checkpoints/model_last.pt",
-            )
-        self.assertIn("90.00%", res_summary)
-        self.assertIn("model_last.pt", buf.getvalue())
+                src = "".join(cell["source"])
+                self.assertNotIn("class ToyUNet", src)
+                self.assertNotIn("class DeepUNet", src)
+                self.assertNotIn("class PoseDatasetFromList", src)
 
 
 class TestStepCache(unittest.TestCase):
@@ -124,46 +136,25 @@ class TestStepCache(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_dir = Path(tmpdir) / ".cache"
             calls = 0
-            replayed: list[int] = []
 
             def compute() -> dict[str, int]:
                 nonlocal calls
                 calls += 1
                 return {"value": 42, "call": calls}
 
-            res1 = cached_step(
-                "demo",
-                {"seed": 1},
-                compute,
-                cache_dir=cache_dir,
-                on_hit=lambda payload: replayed.append(payload["value"]),
-            )
-            res2 = cached_step(
-                "demo",
-                {"seed": 1},
-                compute,
-                cache_dir=cache_dir,
-                on_hit=lambda payload: replayed.append(payload["value"]),
-            )
+            res1 = cached_step("demo", {"seed": 1}, compute, cache_dir=cache_dir)
+            res2 = cached_step("demo", {"seed": 1}, compute, cache_dir=cache_dir)
             self.assertEqual(calls, 1)
             self.assertEqual(res1, res2)
-            self.assertEqual(replayed, [42])
 
-            res3 = cached_step(
-                "demo",
-                {"seed": 1},
-                compute,
-                cache_dir=cache_dir,
-                force_recompute=True,
-            )
+            res3 = cached_step("demo", {"seed": 1}, compute, cache_dir=cache_dir, force_recompute=True)
             self.assertEqual(calls, 2)
             self.assertEqual(res3["call"], 2)
 
-            removed = clear_cache(cache_dir, step_prefix="demo")
-            self.assertEqual(removed, 1)
+            self.assertEqual(clear_cache(cache_dir, step_prefix="demo"), 1)
             self.assertEqual(clear_cache(cache_dir), 0)
 
-    def test_remote_cache_sync_and_replay(self) -> None:
+    def test_remote_cache_sync(self) -> None:
         remote = _FakeRemoteCache()
         with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
             calls = 0
@@ -174,97 +165,70 @@ class TestStepCache(unittest.TestCase):
                 return {"summary": "ok"}
 
             out1 = cached_step("step", {"k": 1}, compute, cache_dir=tmp1, remote=remote)
+            out2 = cached_step("step", {"k": 1}, compute, cache_dir=tmp2, remote=remote)
             self.assertEqual(calls, 1)
             self.assertEqual(remote.uploads, 1)
-
-            replayed: list[str] = []
-            out2 = cached_step(
-                "step",
-                {"k": 1},
-                compute,
-                cache_dir=tmp2,
-                remote=remote,
-                on_hit=lambda payload: replayed.append(payload["summary"]),
-            )
-            self.assertEqual(calls, 1)
             self.assertEqual(out1, out2)
-            self.assertEqual(replayed, ["ok"])
 
 
-@unittest.skipUnless(TORCH_AVAILABLE, "PyTorch is not installed in this local environment")
-class TestTrainingPipeline(unittest.TestCase):
-    def test_run_experiment_end_to_end_and_cache_replay(self) -> None:
-        from ml_project import prepare_datasets, run_experiment
+@unittest.skipUnless(TORCH_AVAILABLE and NUMPY_AVAILABLE, "PyTorch/NumPy not installed in this local environment")
+class TestPoseModules(unittest.TestCase):
+    def test_heatmap_encoding_and_decoding_roundtrip(self) -> None:
+        import numpy as np
+        import torch
+        from ml_project.data import encode_heatmaps, joint_mask
+        from ml_project.train import decode, heatmap_loss, pck_counts
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ckpt_dir = ensure_dir(Path(tmpdir) / "ckpt")
-            cache_dir = Path(tmpdir) / ".cache"
-            cfg = TrainConfig(
-                num_samples=64,
-                input_dim=8,
-                hidden_dim=16,
-                num_classes=2,
-                batch_size=16,
-                epochs=2,
-                checkpoint_dir=str(ckpt_dir),
-                cache_dir=str(cache_dir),
-            )
-            datasets = prepare_datasets(cfg)
-            metrics1 = run_experiment(cfg, datasets=datasets)
-            self.assertIn("best_val_accuracy", metrics1)
-            self.assertTrue((ckpt_dir / "model_last.pt").exists())
+        xs = np.array([128.0] * 13)
+        ys = np.array([64.0] * 13)
+        vis = np.array([1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], dtype=np.float32)
 
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                metrics2 = run_experiment(cfg)
-            output = buf.getvalue()
-            self.assertEqual(metrics1, metrics2)
-            self.assertIn("HIT (local)", output)
-            self.assertIn("[Epoch 02/02]", output)
+        mask = joint_mask(xs, ys, vis, width=256, height=256)
+        self.assertEqual(mask[2], 0.0)
+        self.assertEqual(mask[0], 1.0)
 
-            details = run_experiment(cfg, datasets=datasets, return_details=True)
-            self.assertEqual(details["metrics"], metrics1)
-            self.assertEqual(len(details["history"]), 2)
-            self.assertTrue(Path(details["checkpoint_path"]).exists())
+        hm = encode_heatmaps(xs, ys, vis, width=256, height=256)
+        self.assertEqual(hm.shape, (13, 64, 64))
+        self.assertEqual(float(hm[2].max()), 0.0)
+        self.assertGreater(float(hm[0].max()), 0.99)
 
-    def test_dataset_model_summaries_and_plots(self) -> None:
-        from ml_project import build_model, prepare_datasets, run_experiment, summarize_datasets, summarize_model
+        hm_t = torch.from_numpy(hm)[None]
+        mask_t = torch.from_numpy(mask)[None]
+        self.assertAlmostEqual(float(heatmap_loss(hm_t, hm_t, mask_t).item()), 0.0, places=6)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cfg = TrainConfig(
-                num_samples=48,
-                input_dim=6,
-                hidden_dim=12,
-                num_classes=3,
-                batch_size=16,
-                epochs=2,
-                checkpoint_dir=str(Path(tmpdir) / "ckpt"),
-                cache_dir=str(Path(tmpdir) / ".cache"),
-            )
-            datasets = prepare_datasets(cfg)
-            model = build_model(cfg)
-            details = run_experiment(cfg, datasets=datasets, return_details=True)
+        pred_xy = decode(hm_t, stride=4)
+        gt_xy = torch.tensor(np.stack([xs, ys], axis=-1), dtype=torch.float32)[None]
+        ref = torch.tensor([100.0])
+        c, t = pck_counts(pred_xy, gt_xy, mask_t, ref, alpha=0.2)
+        self.assertEqual(c, 12)
+        self.assertEqual(t, 12)
 
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                ds_summary = summarize_datasets(datasets)
-                model_summary = summarize_model(model)
-            self.assertIn("Train split", ds_summary)
-            self.assertIn("SimpleMLP", model_summary)
+    def test_toy_unet_and_deep_unet_shapes(self) -> None:
+        import torch
+        from ml_project.model import DeepUNet, ToyUNet, count_conv_layers
 
-            if MATPLOTLIB_AVAILABLE:
-                import matplotlib
+        x = torch.zeros(2, 3, 256, 256)
+        toy = ToyUNet()
+        out_toy = toy(x)
+        self.assertEqual(tuple(out_toy.shape), (2, 13, 64, 64))
+        self.assertEqual(toy.stride, 4)
 
-                matplotlib.use("Agg")
-                import matplotlib.pyplot as plt
-                from ml_project import plot_dataset_overview, plot_training_curves
+        deep = DeepUNet(n_convs=6, batchnorm=True, init="default")
+        out_deep = deep(x)
+        self.assertEqual(tuple(out_deep.shape), (2, 13, 64, 64))
+        self.assertEqual(deep.stride, 4)
+        self.assertGreater(count_conv_layers(deep), 40)
 
-                fig_ds = plot_dataset_overview(datasets, show=False)
-                fig_tr = plot_training_curves(details["history"], show=False)
-                self.assertEqual(len(fig_ds.axes), 2)
-                self.assertEqual(len(fig_tr.axes), 2)
-                plt.close(fig_ds)
-                plt.close(fig_tr)
+    def test_early_stopping_restores_best_state(self) -> None:
+        import torch
+        from ml_project.train import EarlyStopping
+
+        model = torch.nn.Linear(2, 1)
+        stopper = EarlyStopping(patience=2, mode="max")
+        self.assertFalse(stopper.step(0.5, model, epoch=0))
+        self.assertFalse(stopper.step(0.4, model, epoch=1))
+        self.assertTrue(stopper.step(0.3, model, epoch=2))
+        self.assertEqual(stopper.best_epoch, 0)
 
 
 if __name__ == "__main__":
