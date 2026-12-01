@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Jupyter / Notebooks
+.ipynb_checkpoints/
+
+# Environment & Secrets
+.env
+.env.*
+
+# Data, cache, models & experiment artifacts (store large files remotely, not in Git)
+.cache/
+data/
+outputs/
+checkpoints/
+logs/
+*.pt
+*.pth
+*.ckpt
+
+# OS & IDEs
+.DS_Store
+.vscode/
+.idea/
