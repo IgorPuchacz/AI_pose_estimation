@@ -16,8 +16,8 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from ml_project.model import build_model
-from ml_project.utils import ensure_dir, get_torch_device, set_seed
+from src.model import build_model
+from src.utils import ensure_dir, get_torch_device, log_progress, progress, set_seed
 
 
 def heatmap_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -62,6 +62,8 @@ def evaluate(
     alphas: Sequence[float] = (0.2, 0.1),
     device: torch.device | str | None = None,
     verbose: bool = False,
+    show_progress: bool = True,
+    desc: str = "Evaluating",
 ) -> dict[str, Any]:
     """Evaluate a pose model and return validation loss and PCK@alpha statistics."""
     dev = torch.device(device) if device is not None else next(model.parameters()).device
@@ -71,21 +73,22 @@ def evaluate(
     correct = {a: 0 for a in alphas}
     total = {a: 0 for a in alphas}
 
-    for batch_idx, (img, hm, mask, xy, ref) in enumerate(loader):
-        if verbose and batch_idx % 10 == 0:
-            print(f"  Evaluating batch {batch_idx + 1}/{len(loader)}...")
+    with progress(loader, desc=desc, unit="batch", leave=False, disable=not show_progress) as bar:
+        for batch_idx, (img, hm, mask, xy, ref) in enumerate(bar):
+            if verbose and batch_idx % 10 == 0:
+                log_progress(f"  Evaluating batch {batch_idx + 1}/{len(loader)}...")
 
-        img, hm, mask, xy, ref = (t.to(dev, non_blocking=True) for t in (img, hm, mask, xy, ref))
-        out = model(img)
+            img, hm, mask, xy, ref = (t.to(dev, non_blocking=True) for t in (img, hm, mask, xy, ref))
+            out = model(img)
 
-        loss_sum += heatmap_loss(out, hm, mask).item()
-        n_batches += 1
+            loss_sum += heatmap_loss(out, hm, mask).item()
+            n_batches += 1
 
-        pred = decode(out, model.stride)
-        for a in alphas:
-            c, t = pck_counts(pred, xy, mask, ref, a)
-            correct[a] += c
-            total[a] += t
+            pred = decode(out, model.stride)
+            for a in alphas:
+                c, t = pck_counts(pred, xy, mask, ref, a)
+                correct[a] += c
+                total[a] += t
 
     res: dict[str, Any] = {"loss": loss_sum / max(n_batches, 1)}
     for a in alphas:
@@ -96,13 +99,14 @@ def evaluate(
 
 
 @torch.no_grad()
-def compute_zero_baseline_loss(loader: DataLoader) -> float:
+def compute_zero_baseline_loss(loader: DataLoader, *, show_progress: bool = True) -> float:
     """Compute the mean MSE loss achieved by predicting all-zero heatmaps on `loader`."""
     tot, n = 0.0, 0
-    for batch in loader:
-        hm = batch[1].float()
-        tot += (hm**2).mean().item() * hm.shape[0]
-        n += hm.shape[0]
+    with progress(loader, desc="Zero-baseline loss", unit="batch", leave=False, disable=not show_progress) as bar:
+        for batch in bar:
+            hm = batch[1].float()
+            tot += (hm**2).mean().item() * hm.shape[0]
+            n += hm.shape[0]
     return tot / max(n, 1)
 
 
@@ -172,6 +176,8 @@ def train(
     optimizer: str = "adam",
     momentum: float = 0.9,
     device: torch.device | str | None = None,
+    desc: str | None = None,
+    show_progress: bool = True,
 ) -> dict[str, list[float]]:
     """Train a pose estimation model with optional linear warm-up, cosine decay, and early stopping."""
     dev = torch.device(device) if device is not None else next(model.parameters()).device
@@ -191,8 +197,8 @@ def train(
         if warmup_steps > 0 and step < warmup_steps:
             return (step + 1) / warmup_steps
         if schedule == "cosine":
-            progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-            return min_lr_factor + (1.0 - min_lr_factor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+            progress_frac = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+            return min_lr_factor + (1.0 - min_lr_factor) * 0.5 * (1.0 + math.cos(math.pi * progress_frac))
         return 1.0
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_factor)
@@ -204,49 +210,80 @@ def train(
         "lr": [],
     }
 
-    for ep in range(epochs):
-        model.train()
-        t0, run_loss, n = time.time(), 0.0, 0
+    with progress(
+        range(epochs),
+        desc=desc or f"Train ({optimizer})",
+        unit="ep",
+        leave=True,
+        disable=not show_progress,
+    ) as epoch_bar:
+        for ep in epoch_bar:
+            model.train()
+            t0, run_loss, n = time.time(), 0.0, 0
 
-        for img, hm, mask, _, _ in train_loader:
-            img, hm, mask = img.to(dev, non_blocking=True), hm.to(dev, non_blocking=True), mask.to(dev, non_blocking=True)
+            with progress(
+                train_loader,
+                desc=f"ep {ep + 1}/{epochs} [train]",
+                unit="batch",
+                leave=False,
+                disable=not show_progress,
+            ) as batch_bar:
+                for img, hm, mask, _, _ in batch_bar:
+                    img, hm, mask = (
+                        img.to(dev, non_blocking=True),
+                        hm.to(dev, non_blocking=True),
+                        mask.to(dev, non_blocking=True),
+                    )
 
-            out = model(img)
-            loss = heatmap_loss(out, hm, mask)
+                    out = model(img)
+                    loss = heatmap_loss(out, hm, mask)
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            sched.step()
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+                    sched.step()
 
-            run_loss += loss.item()
-            n += 1
+                    loss_val = loss.item()
+                    run_loss += loss_val
+                    n += 1
+                    batch_bar.set_postfix(loss=f"{run_loss / n:.5f}")
 
-        mean_train_loss = run_loss / max(n, 1)
-        res = evaluate(model, val_loader, device=dev)
-        history["train_loss"].append(mean_train_loss)
-        history["val_loss"].append(res["loss"])
-        history["val_pck@0.2"].append(res["pck@0.2"])
-        history["val_pck@0.1"].append(res["pck@0.1"])
-        history["lr"].append(opt.param_groups[0]["lr"])
-
-        print(
-            f"ep {ep + 1:02d}/{epochs} | {optimizer} lr {opt.param_groups[0]['lr']:.1e} "
-            f"| train {mean_train_loss:.5f} | val {res['loss']:.5f} "
-            f"| PCK@0.2 {res['pck@0.2'] * 100:5.1f}% | PCK@0.1 {res['pck@0.1'] * 100:5.1f}% "
-            f"| {time.time() - t0:.0f}s"
-        )
-
-        if not math.isfinite(mean_train_loss):
-            print("loss is NaN/inf: diverged, stopping")
-            break
-
-        if stopper is not None and stopper.step(res["pck@0.2"], model, ep):
-            print(
-                f"early stop after epoch {ep + 1} "
-                f"(best epoch {stopper.best_epoch + 1}, PCK@0.2 {stopper.best * 100:.1f}%)"
+            mean_train_loss = run_loss / max(n, 1)
+            res = evaluate(
+                model,
+                val_loader,
+                device=dev,
+                show_progress=show_progress,
+                desc=f"ep {ep + 1}/{epochs} [val]",
             )
-            break
+            history["train_loss"].append(mean_train_loss)
+            history["val_loss"].append(res["loss"])
+            history["val_pck@0.2"].append(res["pck@0.2"])
+            history["val_pck@0.1"].append(res["pck@0.1"])
+            history["lr"].append(opt.param_groups[0]["lr"])
+
+            epoch_bar.set_postfix(
+                train=f"{mean_train_loss:.5f}",
+                val=f"{res['loss']:.5f}",
+                pck02=f"{res['pck@0.2'] * 100:.1f}%",
+            )
+            log_progress(
+                f"ep {ep + 1:02d}/{epochs} | {optimizer} lr {opt.param_groups[0]['lr']:.1e} "
+                f"| train {mean_train_loss:.5f} | val {res['loss']:.5f} "
+                f"| PCK@0.2 {res['pck@0.2'] * 100:5.1f}% | PCK@0.1 {res['pck@0.1'] * 100:5.1f}% "
+                f"| {time.time() - t0:.0f}s"
+            )
+
+            if not math.isfinite(mean_train_loss):
+                log_progress("loss is NaN/inf: diverged, stopping")
+                break
+
+            if stopper is not None and stopper.step(res["pck@0.2"], model, ep):
+                log_progress(
+                    f"early stop after epoch {ep + 1} "
+                    f"(best epoch {stopper.best_epoch + 1}, PCK@0.2 {stopper.best * 100:.1f}%)"
+                )
+                break
 
     if stopper is not None and stopper.best_state is not None:
         model.load_state_dict(stopper.best_state)
@@ -338,6 +375,7 @@ class ExperimentTracker:
         weight_decay: float = 0.0,
         model_fn: Callable[[], nn.Module] | None = None,
         device: torch.device | str | None = None,
+        show_progress: bool = True,
         **extra: Any,
     ) -> dict[str, Any]:
         """Run (or resume from disk) a single experiment, saving history JSON, `.pt` weights, and CSV row."""
@@ -379,7 +417,7 @@ class ExperimentTracker:
             if not already_logged:
                 best_ep = int(np.argmax(history["val_pck@0.2"])) + 1 if history.get("val_pck@0.2") else 1
                 self.log_row(name, history, lr, epochs, seed, float("nan"), best_epoch=best_ep, **log_extra)
-            print(f"[{name} | seed {seed}] loaded from disk")
+            log_progress(f"[{name} | seed {seed}] loaded from disk")
             return history
 
         dev = torch.device(device) if device is not None else get_torch_device()
@@ -408,6 +446,8 @@ class ExperimentTracker:
             optimizer=optimizer,
             momentum=momentum,
             device=dev,
+            desc=f"{name} (s{seed})",
+            show_progress=show_progress,
         )
         runtime = time.time() - start
         history["config"] = config
@@ -422,7 +462,7 @@ class ExperimentTracker:
             else int(np.argmax(history["val_pck@0.2"])) + 1
         )
         row = self.log_row(name, history, lr, epochs, seed, runtime, best_epoch=best_ep, **log_extra)
-        print(
+        log_progress(
             f"[{name} | {optimizer} | seed {seed}] PCK@0.2 {row['pck02']:.1f}% "
             f"(best {row['best_pck02']:.1f}% at epoch {best_ep}) | {runtime:.0f}s"
         )
@@ -479,6 +519,7 @@ def range_test(
     name: str | None = None,
     model_fn: Callable[[], nn.Module] | None = None,
     device: torch.device | str | None = None,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     """Exponential LR range test with JSON caching in `run_dir`."""
     run_path = ensure_dir(run_dir)
@@ -502,37 +543,46 @@ def range_test(
     avg, avg_zero, best = 0.0, 0.0, float("inf")
     batches = itertools.chain.from_iterable(itertools.repeat(train_loader))
 
-    for step, (img, hm, mask, _, _) in zip(range(steps), batches):
-        lr = lr_min * (gamma**step)
-        for group in opt.param_groups:
-            group["lr"] = lr
-        img, hm, mask = img.to(dev), hm.to(dev), mask.to(dev)
+    with progress(
+        zip(range(steps), batches),
+        total=steps,
+        desc=f"LR range test ({optimizer})",
+        unit="step",
+        leave=False,
+        disable=not show_progress,
+    ) as bar:
+        for step, (img, hm, mask, _, _) in bar:
+            lr = lr_min * (gamma**step)
+            for group in opt.param_groups:
+                group["lr"] = lr
+            img, hm, mask = img.to(dev), hm.to(dev), mask.to(dev)
 
-        out = model(img)
-        loss = heatmap_loss(out, hm, mask)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
+            out = model(img)
+            loss = heatmap_loss(out, hm, mask)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
 
-        loss_val = loss.item()
-        if not math.isfinite(loss_val):
-            print(f"step {step}: loss is NaN/inf at lr {lr:.2e}, stopping")
-            break
-        with torch.no_grad():
-            zero = heatmap_loss(torch.zeros_like(hm), hm, mask).item()
+            loss_val = loss.item()
+            if not math.isfinite(loss_val):
+                log_progress(f"step {step}: loss is NaN/inf at lr {lr:.2e}, stopping")
+                break
+            with torch.no_grad():
+                zero = heatmap_loss(torch.zeros_like(hm), hm, mask).item()
 
-        avg = beta * avg + (1.0 - beta) * loss_val
-        avg_zero = beta * avg_zero + (1.0 - beta) * zero
-        smooth = avg / (1.0 - beta ** (step + 1))
-        res["lr"].append(lr)
-        res["loss"].append(loss_val)
-        res["smooth"].append(smooth)
-        res["zero_level"].append(avg_zero / (1.0 - beta ** (step + 1)))
+            avg = beta * avg + (1.0 - beta) * loss_val
+            avg_zero = beta * avg_zero + (1.0 - beta) * zero
+            smooth = avg / (1.0 - beta ** (step + 1))
+            res["lr"].append(lr)
+            res["loss"].append(loss_val)
+            res["smooth"].append(smooth)
+            res["zero_level"].append(avg_zero / (1.0 - beta ** (step + 1)))
+            bar.set_postfix(lr=f"{lr:.1e}", loss=f"{smooth:.5f}")
 
-        best = min(best, smooth)
-        if step > 20 and smooth > blowup_factor * best:
-            print(f"step {step}: loss blew up ({smooth:.5f} > {blowup_factor} x best) at lr {lr:.2e}, stopping")
-            break
+            best = min(best, smooth)
+            if step > 20 and smooth > blowup_factor * best:
+                log_progress(f"step {step}: loss blew up ({smooth:.5f} > {blowup_factor} x best) at lr {lr:.2e}, stopping")
+                break
 
     s = np.asarray(res["smooth"])
     z = np.asarray(res["zero_level"])
@@ -558,6 +608,7 @@ def run_single_batch_overfit(
     seed: int = 0,
     log_every: int = 50,
     device: torch.device | str | None = None,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     """Memorization sanity check: overfit a single mini-batch for `n_steps` gradient steps."""
     dev = torch.device(device) if device is not None else get_torch_device()
@@ -578,27 +629,36 @@ def run_single_batch_overfit(
     pck_milestones: list[tuple[int, int, int]] = []
     t_start = time.time()
 
-    for step in range(n_steps):
-        model.train()
-        loss = heatmap_loss(model(img), hm, mask)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
-        losses.append(loss.item())
+    with progress(
+        range(n_steps),
+        desc="Single-batch overfit",
+        unit="step",
+        leave=False,
+        disable=not show_progress,
+    ) as bar:
+        for step in bar:
+            model.train()
+            loss = heatmap_loss(model(img), hm, mask)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            loss_val = loss.item()
+            losses.append(loss_val)
 
-        if step % log_every == 0 or step == n_steps - 1:
-            if dev.type == "cuda":
-                torch.cuda.synchronize()
-            elapsed = time.time() - t_start
-            model.eval()
-            with torch.no_grad():
-                c, t = pck_counts(decode(model(img), model.stride), xy, mask, ref, 0.2)
-            pck_milestones.append((step, c, t))
-            pct = 100.0 * c / max(t, 1)
-            print(
-                f"step {step:3d} | loss {loss.item():.5f} | "
-                f"PCK@0.2 {c:3d}/{t} ({pct:5.1f}%) | elapsed {elapsed:.1f}s"
-            )
+            if step % log_every == 0 or step == n_steps - 1:
+                if dev.type == "cuda":
+                    torch.cuda.synchronize()
+                elapsed = time.time() - t_start
+                model.eval()
+                with torch.no_grad():
+                    c, t = pck_counts(decode(model(img), model.stride), xy, mask, ref, 0.2)
+                pck_milestones.append((step, c, t))
+                pct = 100.0 * c / max(t, 1)
+                bar.set_postfix(loss=f"{loss_val:.5f}", pck02=f"{pct:.1f}%")
+                log_progress(
+                    f"step {step:3d} | loss {loss_val:.5f} | "
+                    f"PCK@0.2 {c:3d}/{t} ({pct:5.1f}%) | elapsed {elapsed:.1f}s"
+                )
 
     return {
         "zeros_baseline_loss": zeros_loss,

@@ -7,8 +7,8 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
-from ml_project.config import ModelConfig
-from ml_project.utils import get_torch_device
+from src.config import ModelConfig
+from src.utils import get_torch_device
 
 
 class ConvBlock(nn.Module):

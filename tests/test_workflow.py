@@ -10,14 +10,13 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from ml_project.cache import cached_step, clear_cache, compute_cache_key  # noqa: E402
-from ml_project.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig  # noqa: E402
-from ml_project.utils import ensure_dir, get_device_info, is_colab, set_seed  # noqa: E402
-from ml_project.viz import format_device_summary, format_eval_summary  # noqa: E402
+from src.cache import cached_step, clear_cache, compute_cache_key  # noqa: E402
+from src.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig  # noqa: E402
+from src.utils import ensure_dir, get_device_info, is_colab, log_progress, progress, set_seed  # noqa: E402
+from src.viz import format_device_summary, format_eval_summary  # noqa: E402
 
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
 NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
@@ -100,9 +99,11 @@ class TestConfigAndUtils(unittest.TestCase):
         self.assertIn("80.74%", summary)
         self.assertIn("7550 / 9351", buf.getvalue())
 
-    def test_orchestrator_notebook_is_clean_and_thin(self) -> None:
-        nb_path = ROOT / "notebooks" / "01_orchestrator.ipynb"
+    def test_main_notebook_is_clean_and_thin(self) -> None:
+        nb_path = ROOT / "main.ipynb"
         self.assertTrue(nb_path.is_file())
+        self.assertFalse((ROOT / "notebooks").exists())
+        self.assertFalse((ROOT / "src" / "ml_project").exists())
         data = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(data["nbformat"], 4)
         for cell in data["cells"]:
@@ -113,6 +114,27 @@ class TestConfigAndUtils(unittest.TestCase):
                 self.assertNotIn("class ToyUNet", src)
                 self.assertNotIn("class DeepUNet", src)
                 self.assertNotIn("class PoseDatasetFromList", src)
+
+    def test_progress_helper_and_log_progress(self) -> None:
+        items = [1, 2, 3]
+        self.assertEqual(list(progress(items, desc="test", disable=True)), items)
+
+        collected = []
+        with progress(items, desc="ctx", total=len(items), disable=True) as bar:
+            bar.set_description("running")
+            for item in bar:
+                collected.append(item)
+                bar.set_postfix(item=item)
+        self.assertEqual(collected, items)
+
+        with progress(total=2, desc="manual", disable=True) as manual_bar:
+            manual_bar.update(1)
+            manual_bar.update(1)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            log_progress("epoch finished")
+        self.assertIn("epoch finished", buf.getvalue())
 
 
 class TestStepCache(unittest.TestCase):
@@ -176,8 +198,8 @@ class TestPoseModules(unittest.TestCase):
     def test_heatmap_encoding_and_decoding_roundtrip(self) -> None:
         import numpy as np
         import torch
-        from ml_project.data import encode_heatmaps, joint_mask
-        from ml_project.train import decode, heatmap_loss, pck_counts
+        from src.data import encode_heatmaps, joint_mask
+        from src.train import decode, heatmap_loss, pck_counts
 
         xs = np.array([128.0] * 13)
         ys = np.array([64.0] * 13)
@@ -205,7 +227,7 @@ class TestPoseModules(unittest.TestCase):
 
     def test_toy_unet_and_deep_unet_shapes(self) -> None:
         import torch
-        from ml_project.model import DeepUNet, ToyUNet, count_conv_layers
+        from src.model import DeepUNet, ToyUNet, count_conv_layers
 
         x = torch.zeros(2, 3, 256, 256)
         toy = ToyUNet()
@@ -221,7 +243,7 @@ class TestPoseModules(unittest.TestCase):
 
     def test_early_stopping_restores_best_state(self) -> None:
         import torch
-        from ml_project.train import EarlyStopping
+        from src.train import EarlyStopping
 
         model = torch.nn.Linear(2, 1)
         stopper = EarlyStopping(patience=2, mode="max")

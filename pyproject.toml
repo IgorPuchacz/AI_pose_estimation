@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ml-project"
 version = "0.1.0"
-description = "2D Human Pose Estimation on Penn Action: thin Colab orchestrator notebook + modular src/ package"
+description = "2D Human Pose Estimation on Penn Action: thin Colab main notebook + modular src/ package"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,6 +16,7 @@ dependencies = [
     "pillow>=10.0.0",
     "pandas>=2.0.0",
     "matplotlib>=3.8.0",
+    "tqdm>=4.65.0",
 ]
 
 [project.optional-dependencies]
@@ -25,9 +26,9 @@ dev = [
     "ruff>=0.4",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["."]

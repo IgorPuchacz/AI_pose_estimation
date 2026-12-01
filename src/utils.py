@@ -7,11 +7,73 @@ import random
 import shutil
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ml_project.config import DEFAULT_ARCHIVE_CANDIDATES
+from src.config import DEFAULT_ARCHIVE_CANDIDATES
+
+
+class _DummyProgress:
+    """Fallback progress wrapper when `tqdm` is unavailable or disabled."""
+
+    def __init__(self, iterable=None, total: int | None = None, **_kwargs: Any) -> None:
+        self._iterable = iterable
+        self.total = total
+
+    def __iter__(self):
+        if self._iterable is None:
+            return iter(())
+        return iter(self._iterable)
+
+    def __enter__(self) -> _DummyProgress:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def update(self, n: int = 1) -> None:
+        pass
+
+    def set_postfix(self, ordered_dict=None, refresh: bool = True, **kwargs: Any) -> None:
+        pass
+
+    def set_description(self, desc: str | None = None, refresh: bool = True) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def progress(
+    iterable=None,
+    *,
+    desc: str | None = None,
+    total: int | None = None,
+    unit: str = "it",
+    leave: bool = True,
+    disable: bool = False,
+    **kwargs: Any,
+):
+    """Wrap an iterable or manual counter with `tqdm.auto`, falling back cleanly if unavailable."""
+    if disable:
+        return _DummyProgress(iterable, total=total)
+    try:
+        from tqdm.auto import tqdm
+    except ImportError:
+        return _DummyProgress(iterable, total=total)
+    return tqdm(iterable, desc=desc, total=total, unit=unit, leave=leave, **kwargs)
+
+
+def log_progress(message: str) -> None:
+    """Print a status line without corrupting active tqdm progress bars."""
+    try:
+        from tqdm.auto import tqdm
+    except ImportError:
+        print(message)
+        return
+    tqdm.write(message)
 
 
 def is_colab() -> bool:
@@ -102,6 +164,58 @@ def mount_google_drive(mount_point: str = "/content/drive") -> Path | None:
     return Path(mount_point)
 
 
+def _copy_file_with_progress(
+    src: Path,
+    dst: Path,
+    *,
+    total_bytes: int | None = None,
+    chunk_size: int = 8 * 1024 * 1024,
+) -> None:
+    """Copy a large file in chunks while displaying a byte-level progress bar."""
+    size = total_bytes if total_bytes is not None else src.stat().st_size
+    with (
+        src.open("rb") as f_src,
+        dst.open("wb") as f_dst,
+        progress(
+            total=size,
+            desc="Copying archive",
+            unit="B",
+            unit_scale=True,
+            unit_divisor=1024,
+            leave=False,
+        ) as bar,
+    ):
+        while True:
+            chunk = f_src.read(chunk_size)
+            if not chunk:
+                break
+            f_dst.write(chunk)
+            bar.update(len(chunk))
+    shutil.copystat(src, dst)
+
+
+def _extract_tar_gz_with_progress(archive_path: Path, dest_dir: Path) -> None:
+    """Extract a `.tar.gz` archive with native `tar` while streaming progress."""
+    cmd = ["tar", "-xzvf", str(archive_path), "-C", str(dest_dir)]
+    tail: deque[str] = deque(maxlen=20)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    with progress(desc="Extracting archive", unit="file", leave=False) as bar:
+        for line in proc.stdout:
+            tail.append(line.rstrip())
+            bar.update(1)
+    ret = proc.wait()
+    if ret != 0:
+        detail = "\n".join(tail)
+        raise subprocess.CalledProcessError(ret, cmd, output=detail)
+
+
 def prepare_penn_action_dataset(
     local_dir: str | Path = "/content/Penn_Action",
     archive_candidates: Sequence[str | Path] = DEFAULT_ARCHIVE_CANDIDATES,
@@ -138,18 +252,16 @@ def prepare_penn_action_dataset(
     if local_archive.exists():
         local_archive.unlink()
 
-    drive_sz_gb = drive_archive.stat().st_size / (1024**3)
+    drive_sz = drive_archive.stat().st_size
+    drive_sz_gb = drive_sz / (1024**3)
     print(f"[data] Found archive   : {drive_archive} ({drive_sz_gb:.2f} GB)")
     print(f"[data] Copying archive : {local_archive}")
     local_dataset_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(drive_archive, local_archive)
+    _copy_file_with_progress(drive_archive, local_archive, total_bytes=drive_sz)
 
     print(f"[data] Extracting to   : {local_dataset_dir.parent}")
     try:
-        subprocess.run(
-            ["tar", "-xzf", str(local_archive), "-C", str(local_dataset_dir.parent)],
-            check=True,
-        )
+        _extract_tar_gz_with_progress(local_archive, local_dataset_dir.parent)
     finally:
         if local_archive.exists():
             local_archive.unlink()

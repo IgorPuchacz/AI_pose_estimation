@@ -1,17 +1,19 @@
 """Modular Penn Action 2D Human Pose Estimation package orchestrated from thin notebooks."""
 
-from ml_project.cache import clear_cache
-from ml_project.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig
-from ml_project.utils import (
+from src.cache import clear_cache
+from src.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig
+from src.utils import (
     ensure_dir,
     get_device_info,
     is_colab,
+    log_progress,
     mount_google_drive,
     prepare_penn_action_dataset,
+    progress,
     resolve_run_dir,
     set_seed,
 )
-from ml_project.viz import (
+from src.viz import (
     denormalise,
     format_dataset_summary,
     format_device_summary,
@@ -49,6 +51,7 @@ __all__ = [
     "format_multiseed_summary",
     "get_device_info",
     "is_colab",
+    "log_progress",
     "mount_google_drive",
     "plot_annotated_frame_and_heatmaps",
     "plot_augmentation_comparison",
@@ -65,6 +68,7 @@ __all__ = [
     "plot_warmup_rescue",
     "prepare_penn_action_data",
     "prepare_penn_action_dataset",
+    "progress",
     "resolve_run_dir",
     "set_seed",
 ]
@@ -72,13 +76,13 @@ __all__ = [
 
 def build_model(config: ModelConfig | None = None, **kwargs):
     """Lazily import model builder so lightweight helpers work without torch."""
-    from ml_project.model import build_model as _build_model
+    from src.model import build_model as _build_model
 
     return _build_model(config, **kwargs)
 
 
 def prepare_penn_action_data(config: DatasetConfig | None = None, **kwargs):
     """Lazily import Penn Action data pipeline so lightweight helpers work without torch."""
-    from ml_project.data import prepare_penn_action_data as _prepare_penn_action_data
+    from src.data import prepare_penn_action_data as _prepare_penn_action_data
 
     return _prepare_penn_action_data(config, **kwargs)

@@ -14,48 +14,60 @@ from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader
 
-from ml_project.data import AugPoseDataset, NUM_JOINTS, PoseDatasetFromList
-from ml_project.train import decode, heatmap_loss
-from ml_project.utils import get_torch_device
+from src.data import AugPoseDataset, NUM_JOINTS, PoseDatasetFromList
+from src.train import decode, heatmap_loss
+from src.utils import get_torch_device, progress
 
 
-def scan_annotation_mismatches(root: str | Path, video_ids: Sequence[str]) -> list[dict[str, Any]]:
+def scan_annotation_mismatches(
+    root: str | Path,
+    video_ids: Sequence[str],
+    *,
+    show_progress: bool = True,
+) -> list[dict[str, Any]]:
     """Scan all `.mat` files to identify videos whose frame count differs from annotation rows."""
     import scipy.io as sio
 
     root_path = Path(root)
     problems: list[dict[str, Any]] = []
 
-    for vid in video_ids:
-        mat = sio.loadmat(root_path / "labels" / f"{vid}.mat", squeeze_me=True)
-        x_arr = np.atleast_2d(mat["x"])
-        y_arr = np.atleast_2d(mat["y"])
-        v_arr = np.atleast_2d(mat["visibility"])
-        b_arr = np.atleast_2d(mat["bbox"])
-        frames = sorted(glob(str(root_path / "frames" / vid / "*.jpg")))
-        n_frames = len(frames)
+    with progress(
+        video_ids,
+        desc="Scanning .mat annotations",
+        unit="vid",
+        leave=False,
+        disable=not show_progress,
+    ) as bar:
+        for vid in bar:
+            mat = sio.loadmat(root_path / "labels" / f"{vid}.mat", squeeze_me=True)
+            x_arr = np.atleast_2d(mat["x"])
+            y_arr = np.atleast_2d(mat["y"])
+            v_arr = np.atleast_2d(mat["visibility"])
+            b_arr = np.atleast_2d(mat["bbox"])
+            frames = sorted(glob(str(root_path / "frames" / vid / "*.jpg")))
+            n_frames = len(frames)
 
-        issues: list[str] = []
-        if len(x_arr) != n_frames:
-            issues.append(f"X: {len(x_arr)} rows")
-        if len(y_arr) != n_frames:
-            issues.append(f"Y: {len(y_arr)} rows")
-        if len(v_arr) != n_frames:
-            issues.append(f"Visibility: {len(v_arr)} rows")
-        if len(b_arr) != n_frames:
-            issues.append(f"BBox: {len(b_arr)} rows")
+            issues: list[str] = []
+            if len(x_arr) != n_frames:
+                issues.append(f"X: {len(x_arr)} rows")
+            if len(y_arr) != n_frames:
+                issues.append(f"Y: {len(y_arr)} rows")
+            if len(v_arr) != n_frames:
+                issues.append(f"Visibility: {len(v_arr)} rows")
+            if len(b_arr) != n_frames:
+                issues.append(f"BBox: {len(b_arr)} rows")
 
-        if issues:
-            problems.append(
-                {
-                    "video": vid,
-                    "frames": n_frames,
-                    "joint_rows": len(x_arr),
-                    "bbox_rows": len(b_arr),
-                    "issues": issues,
-                    "missing_bbox_frames": frames[len(b_arr) :] if len(b_arr) < n_frames else [],
-                }
-            )
+            if issues:
+                problems.append(
+                    {
+                        "video": vid,
+                        "frames": n_frames,
+                        "joint_rows": len(x_arr),
+                        "bbox_rows": len(b_arr),
+                        "issues": issues,
+                        "missing_bbox_frames": frames[len(b_arr) :] if len(b_arr) < n_frames else [],
+                    }
+                )
 
     print("=" * 60)
     print(f"ANNOTATION MISMATCH SCAN ({len(video_ids)} videos)")
@@ -70,20 +82,27 @@ def scan_annotation_mismatches(root: str | Path, video_ids: Sequence[str]) -> li
     return problems
 
 
-def check_label_stats(dataset: PoseDatasetFromList, *, n: int = 2000, seed: int = 0) -> dict[str, Any]:
+def check_label_stats(
+    dataset: PoseDatasetFromList,
+    *,
+    n: int = 2000,
+    seed: int = 0,
+    show_progress: bool = True,
+) -> dict[str, Any]:
     """Compute visibility fractions and heatmap peak statistics on `n` sampled frames."""
     rng = random.Random(seed)
     idxs = rng.sample(range(len(dataset)), min(n, len(dataset)))
     vis_all, peak_vis, peak_invis = [], [], []
 
-    for i in idxs:
-        sample = dataset[i]
-        hm = sample[1]
-        vis = torch.tensor(dataset.vis[i], dtype=torch.float32)
-        peaks = hm.amax(dim=(1, 2))
-        vis_all.append(vis)
-        peak_vis.append(peaks[vis > 0])
-        peak_invis.append(peaks[vis == 0])
+    with progress(idxs, desc="Checking label stats", unit="img", leave=False, disable=not show_progress) as bar:
+        for i in bar:
+            sample = dataset[i]
+            hm = sample[1]
+            vis = torch.tensor(dataset.vis[i], dtype=torch.float32)
+            peaks = hm.amax(dim=(1, 2))
+            vis_all.append(vis)
+            peak_vis.append(peaks[vis > 0])
+            peak_invis.append(peaks[vis == 0])
 
     vis_stack = torch.stack(vis_all)
     pv = torch.cat(peak_vis) if peak_vis else torch.tensor([0.0])
@@ -125,6 +144,7 @@ def check_empty_visible_heatmaps(
     *,
     n: int = 2000,
     seed: int = 0,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     """Count raw-visible joints whose encoded heatmap is empty (e.g., out-of-frame coordinates)."""
     rng = random.Random(seed)
@@ -132,12 +152,13 @@ def check_empty_visible_heatmaps(
 
     zero_visible = 0
     total_visible = 0
-    for i in idxs:
-        hm = dataset[i][1]
-        vis = torch.tensor(dataset.vis[i], dtype=torch.float32)
-        peaks = hm.amax(dim=(1, 2))
-        zero_visible += int(((vis > 0) & (peaks == 0)).sum().item())
-        total_visible += int((vis > 0).sum().item())
+    with progress(idxs, desc="Checking empty heatmaps", unit="img", leave=False, disable=not show_progress) as bar:
+        for i in bar:
+            hm = dataset[i][1]
+            vis = torch.tensor(dataset.vis[i], dtype=torch.float32)
+            peaks = hm.amax(dim=(1, 2))
+            zero_visible += int(((vis > 0) & (peaks == 0)).sum().item())
+            total_visible += int((vis > 0).sum().item())
 
     pct = 100.0 * zero_visible / max(total_visible, 1)
     print("=" * 55)
@@ -228,6 +249,7 @@ def check_image_sizes(
     *,
     sample_size: int = 200,
     seed: int = 0,
+    show_progress: bool = True,
 ) -> tuple[list[int], list[int]]:
     """Sample original image dimensions before resizing and print summary stats."""
     rng = random.Random(seed)
@@ -235,14 +257,15 @@ def check_image_sizes(
     widths: list[int] = []
     heights: list[int] = []
 
-    for path in sampled:
-        try:
-            with Image.open(path) as img:
-                w, h = img.size
-                widths.append(w)
-                heights.append(h)
-        except Exception:
-            pass
+    with progress(sampled, desc="Checking image sizes", unit="img", leave=False, disable=not show_progress) as bar:
+        for path in bar:
+            try:
+                with Image.open(path) as img:
+                    w, h = img.size
+                    widths.append(w)
+                    heights.append(h)
+            except Exception:
+                pass
 
     if widths:
         print(f"Width : min={min(widths)}, max={max(widths)}, median={int(np.median(widths))}")
@@ -252,15 +275,22 @@ def check_image_sizes(
     return widths, heights
 
 
-def check_tensor_stats(loader: DataLoader, *, n_batches: int = 5) -> dict[str, list[float]]:
+def check_tensor_stats(
+    loader: DataLoader,
+    *,
+    n_batches: int = 5,
+    show_progress: bool = True,
+) -> dict[str, list[float]]:
     """Compute per-channel RGB mean and std across `n_batches` to verify normalization."""
     all_means, all_stds = [], []
-    for i, batch in enumerate(loader):
-        if i >= n_batches:
-            break
-        images = batch[0]
-        all_means.append(images.mean(dim=[0, 2, 3]).numpy())
-        all_stds.append(images.std(dim=[0, 2, 3]).numpy())
+    total = min(n_batches, len(loader))
+    with progress(loader, total=total, desc="Checking tensor stats", unit="batch", leave=False, disable=not show_progress) as bar:
+        for i, batch in enumerate(bar):
+            if i >= n_batches:
+                break
+            images = batch[0]
+            all_means.append(images.mean(dim=[0, 2, 3]).numpy())
+            all_stds.append(images.std(dim=[0, 2, 3]).numpy())
 
     mean = np.array(all_means).mean(axis=0)
     std = np.array(all_stds).mean(axis=0)
@@ -402,17 +432,20 @@ def verify_augmentation_noop(
     indices: Sequence[int],
     *,
     max_samples: int = 50,
+    show_progress: bool = True,
 ) -> bool:
     """Verify `AugPoseDataset(flip_p=0.0)` reproduces `PoseDatasetFromList` targets exactly."""
     prev_meta = train_dataset.return_meta
     train_dataset.return_meta = True
     noop = AugPoseDataset(train_dataset, flip_p=0.0)
+    sample_idxs = list(indices)[:max_samples]
     try:
-        for i in list(indices)[:max_samples]:
-            a, b = noop[i], train_dataset[i]
-            assert torch.allclose(a[0], b[0], atol=1e-5), f"image differs at {i}"
-            assert torch.allclose(a[1], b[1], atol=1e-6), f"heatmap differs at {i}"
-            assert torch.equal(a[2], b[2]) and torch.allclose(a[3], b[3], atol=1e-4), f"mask/xy differ at {i}"
+        with progress(sample_idxs, desc="Verifying aug no-op", unit="img", leave=False, disable=not show_progress) as bar:
+            for i in bar:
+                a, b = noop[i], train_dataset[i]
+                assert torch.allclose(a[0], b[0], atol=1e-5), f"image differs at {i}"
+                assert torch.allclose(a[1], b[1], atol=1e-6), f"heatmap differs at {i}"
+                assert torch.equal(a[2], b[2]) and torch.allclose(a[3], b[3], atol=1e-4), f"mask/xy differ at {i}"
     finally:
         train_dataset.return_meta = prev_meta
     print(f"No-op check passed across {min(max_samples, len(indices))} frames: AugPoseDataset(0) == PoseDatasetFromList")
@@ -425,14 +458,17 @@ def verify_augmentation_peak_alignment(
     *,
     stride: int = 4,
     max_samples: int = 300,
+    show_progress: bool = True,
 ) -> dict[str, float]:
     """Verify decoded heatmap peaks align with transformed `xy` within one heatmap cell (~stride px)."""
     errs = []
-    for i in list(indices)[:max_samples]:
-        _, hm, mask, xy, _ = aug_dataset[i]
-        dist = (decode(hm[None], stride)[0] - xy).norm(dim=-1)[mask > 0]
-        if len(dist):
-            errs.append(dist)
+    sample_idxs = list(indices)[:max_samples]
+    with progress(sample_idxs, desc="Verifying aug peak alignment", unit="img", leave=False, disable=not show_progress) as bar:
+        for i in bar:
+            _, hm, mask, xy, _ = aug_dataset[i]
+            dist = (decode(hm[None], stride)[0] - xy).norm(dim=-1)[mask > 0]
+            if len(dist):
+                errs.append(dist)
     all_errs = torch.cat(errs) if errs else torch.tensor([0.0])
     mean_px = float(all_errs.mean().item())
     max_px = float(all_errs.max().item())

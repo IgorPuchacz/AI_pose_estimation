@@ -284,7 +284,7 @@ def plot_joint_visibility(dataset, *, show: bool = True) -> Any:
         return None
 
     import numpy as np
-    from ml_project.data import JOINT_NAMES
+    from src.data import JOINT_NAMES
 
     visibility = np.stack([np.asarray(v).reshape(-1) > 0 for v in dataset.vis])
     visible_counts = visibility.sum(axis=0)
@@ -520,7 +520,7 @@ def plot_network_diagnostics(model, batch, *, title: str = "", show: bool = True
     if plt is None:
         return None
 
-    from ml_project.diagnostics import activation_stats, grad_flow, run_device_check_device
+    from src.diagnostics import activation_stats, grad_flow, run_device_check_device
 
     dev = run_device_check_device(model)
     imgs, hms, masks = (t.to(dev) for t in batch[:3])
@@ -555,7 +555,7 @@ def plot_augmentation_samples(dataset, indices: Sequence[int], title: str = "", 
         return None
 
     import numpy as np
-    from ml_project.data import LEFT_JOINTS, RIGHT_JOINTS
+    from src.data import LEFT_JOINTS, RIGHT_JOINTS
 
     fig, axes = plt.subplots(1, len(indices), figsize=(4 * len(indices), 4), squeeze=False)
     img_size = dataset.img_size

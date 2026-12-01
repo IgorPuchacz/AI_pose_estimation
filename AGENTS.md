@@ -4,10 +4,10 @@ This repository follows a **thin-notebook / modular-src** architecture designed 
 
 ## Core Rules
 
-1. **Keep notebooks thin (`notebooks/`):**
-   - Notebooks are orchestrators only: environment bootstrap, config creation, calling `run_experiment()` / high-level functions, and displaying results.
+1. **Keep the root notebook thin (`main.ipynb`):**
+   - Notebooks are runners only: environment bootstrap, config creation, calling `run_experiment()` / high-level functions, and displaying results.
    - **Never** define model architectures, datasets, training loops, or utility helpers inside `.ipynb` cells.
-2. **Put all logic in `src/ml_project/`:**
+2. **Put all logic in `src/`:**
    - `config.py` — typed configuration dataclasses (`TrainConfig`).
    - `data.py` — dataset generation/loading and `DataLoader` creation.
    - `model.py` — neural network modules.

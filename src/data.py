@@ -15,7 +15,8 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms
 
-from ml_project.config import AugmentConfig, DatasetConfig
+from src.config import AugmentConfig, DatasetConfig
+from src.utils import log_progress, progress
 
 IMG_SIZE = 256
 HM_SIZE = 64
@@ -348,6 +349,8 @@ def build_lists(
     video_ids: Sequence[str],
     *,
     warn: bool = True,
+    show_progress: bool = True,
+    desc: str = "Loading annotations",
 ) -> tuple[list[str], list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     """Read `.mat` annotations and frame paths for a list of Penn Action video IDs."""
     import scipy.io as sio
@@ -359,32 +362,35 @@ def build_lists(
     vis: list[np.ndarray] = []
     bboxes: list[np.ndarray] = []
 
-    for vid in video_ids:
-        mat = sio.loadmat(root_path / "labels" / f"{vid}.mat", squeeze_me=True)
-        x_arr, y_arr, v_arr = (np.atleast_2d(mat[k]) for k in ("x", "y", "visibility"))
-        b_arr = np.atleast_2d(mat["bbox"])
+    with progress(video_ids, desc=desc, unit="vid", leave=False, disable=not show_progress) as bar:
+        for vid in bar:
+            mat = sio.loadmat(root_path / "labels" / f"{vid}.mat", squeeze_me=True)
+            x_arr, y_arr, v_arr = (np.atleast_2d(mat[k]) for k in ("x", "y", "visibility"))
+            b_arr = np.atleast_2d(mat["bbox"])
 
-        frames = sorted(glob(str(root_path / "frames" / vid / "*.jpg")))
-        if not (len(frames) == len(x_arr) == len(y_arr) == len(v_arr)):
-            raise ValueError(
-                f"Frame/joint count mismatch in video {vid}: "
-                f"frames={len(frames)}, x={len(x_arr)}, y={len(y_arr)}, vis={len(v_arr)}"
-            )
+            frames = sorted(glob(str(root_path / "frames" / vid / "*.jpg")))
+            if not (len(frames) == len(x_arr) == len(y_arr) == len(v_arr)):
+                raise ValueError(
+                    f"Frame/joint count mismatch in video {vid}: "
+                    f"frames={len(frames)}, x={len(x_arr)}, y={len(y_arr)}, vis={len(v_arr)}"
+                )
 
-        if len(b_arr) != len(frames):
-            if warn:
-                print(f"  [Warning] Video {vid}: {len(frames)} frames, {len(b_arr)} bboxes (padding missing with NaN)")
-            if len(b_arr) < len(frames):
-                missing = len(frames) - len(b_arr)
-                b_arr = np.vstack([b_arr, np.full((missing, 4), np.nan)])
-            else:
-                raise ValueError(f"Unexpected bbox count in {vid}: {len(b_arr)} > {len(frames)}")
+            if len(b_arr) != len(frames):
+                if warn:
+                    log_progress(
+                        f"  [Warning] Video {vid}: {len(frames)} frames, {len(b_arr)} bboxes (padding missing with NaN)"
+                    )
+                if len(b_arr) < len(frames):
+                    missing = len(frames) - len(b_arr)
+                    b_arr = np.vstack([b_arr, np.full((missing, 4), np.nan)])
+                else:
+                    raise ValueError(f"Unexpected bbox count in {vid}: {len(b_arr)} > {len(frames)}")
 
-        paths.extend(frames)
-        xs.extend(list(x_arr))
-        ys.extend(list(y_arr))
-        vis.extend(list(v_arr))
-        bboxes.extend(list(b_arr))
+            paths.extend(frames)
+            xs.extend(list(x_arr))
+            ys.extend(list(y_arr))
+            vis.extend(list(v_arr))
+            bboxes.extend(list(b_arr))
 
     return paths, xs, ys, vis, bboxes
 
@@ -394,16 +400,17 @@ def split_video_ids(
     *,
     val_fraction: float = 0.1,
     seed: int = 0,
+    show_progress: bool = True,
 ) -> tuple[list[str], list[str], list[str]]:
     """Split Penn Action videos into `(train_ids, val_ids, test_ids)` by video ID."""
     import scipy.io as sio
 
     root_path = Path(root)
     video_ids = sorted(p.name for p in (root_path / "frames").iterdir() if p.is_dir())
-    flags = {
-        vid: int(sio.loadmat(root_path / "labels" / f"{vid}.mat", squeeze_me=True)["train"])
-        for vid in video_ids
-    }
+    flags: dict[str, int] = {}
+    with progress(video_ids, desc="Reading video split flags", unit="vid", leave=False, disable=not show_progress) as bar:
+        for vid in bar:
+            flags[vid] = int(sio.loadmat(root_path / "labels" / f"{vid}.mat", squeeze_me=True)["train"])
 
     train_pool = [v for v in video_ids if flags[v] == 1]
     test_ids = [v for v in video_ids if flags[v] != 1]
@@ -433,6 +440,7 @@ def prepare_penn_action_data(
     *,
     return_meta: bool = True,
     warn: bool = True,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     """Build full splits, temporal dev subsets, and PyTorch DataLoaders for Penn Action."""
     cfg = config or DatasetConfig()
@@ -446,6 +454,7 @@ def prepare_penn_action_data(
         cfg.root,
         val_fraction=cfg.val_split,
         seed=cfg.split_seed,
+        show_progress=show_progress,
     )
 
     ds_kwargs = {
@@ -456,9 +465,18 @@ def prepare_penn_action_data(
         "num_joints": cfg.num_joints,
         "sigma": cfg.sigma,
     }
-    train_dataset = PoseDatasetFromList(*build_lists(cfg.root, train_ids, warn=warn), **ds_kwargs)
-    val_dataset = PoseDatasetFromList(*build_lists(cfg.root, val_ids, warn=warn), **ds_kwargs)
-    test_dataset = PoseDatasetFromList(*build_lists(cfg.root, test_ids, warn=warn), **ds_kwargs)
+    train_dataset = PoseDatasetFromList(
+        *build_lists(cfg.root, train_ids, warn=warn, show_progress=show_progress, desc="Loading train annotations"),
+        **ds_kwargs,
+    )
+    val_dataset = PoseDatasetFromList(
+        *build_lists(cfg.root, val_ids, warn=warn, show_progress=show_progress, desc="Loading val annotations"),
+        **ds_kwargs,
+    )
+    test_dataset = PoseDatasetFromList(
+        *build_lists(cfg.root, test_ids, warn=warn, show_progress=show_progress, desc="Loading test annotations"),
+        **ds_kwargs,
+    )
 
     train_dev_idxs = dev_indices(train_dataset, cfg.dev_every_train)
     val_dev_idxs = dev_indices(val_dataset, cfg.dev_every_val)
