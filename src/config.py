@@ -39,7 +39,7 @@ class DatasetConfig:
     dev_every_val: int = 10
     batch_size: int = 32
     val_batch_size: int = 64
-    num_workers: int = 2
+    num_workers: int = 0
     pin_memory: bool = False
     archive_candidates: tuple[str, ...] = DEFAULT_ARCHIVE_CANDIDATES
     run_dir: str = "/content/drive/MyDrive/pennaction_project/runs"

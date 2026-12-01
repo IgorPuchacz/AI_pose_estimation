@@ -485,14 +485,12 @@ def prepare_penn_action_data(
     val_dev = Subset(val_dataset, val_dev_idxs)
 
     pin = cfg.pin_memory and torch.cuda.is_available()
-    persist = cfg.num_workers > 0
     train_loader = DataLoader(
         train_dev,
         batch_size=cfg.batch_size,
         shuffle=True,
         num_workers=cfg.num_workers,
         pin_memory=pin,
-        persistent_workers=persist,
     )
     val_loader = DataLoader(
         val_dev,
@@ -500,7 +498,6 @@ def prepare_penn_action_data(
         shuffle=False,
         num_workers=cfg.num_workers,
         pin_memory=pin,
-        persistent_workers=persist,
     )
     test_loader = DataLoader(
         test_dataset,
@@ -508,7 +505,6 @@ def prepare_penn_action_data(
         shuffle=False,
         num_workers=cfg.num_workers,
         pin_memory=pin,
-        persistent_workers=persist,
     )
 
     return {
@@ -535,7 +531,7 @@ def make_aug_loader(
     aug_config: AugmentConfig | dict[str, Any],
     *,
     batch_size: int = 32,
-    num_workers: int = 2,
+    num_workers: int = 0,
     pin_memory: bool = False,
 ) -> DataLoader:
     """Create a DataLoader wrapping `AugPoseDataset` over the given dev subset indices."""
@@ -557,5 +553,4 @@ def make_aug_loader(
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin,
-        persistent_workers=num_workers > 0,
     )
