@@ -4,7 +4,6 @@ import importlib.util
 import io
 import json
 import sys
-import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -13,36 +12,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.cache import cached_step, clear_cache, compute_cache_key  # noqa: E402
 from src.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig  # noqa: E402
 from src.utils import ensure_dir, get_device_info, is_colab, log_progress, progress, set_seed  # noqa: E402
 from src.viz import format_device_summary, format_eval_summary  # noqa: E402
 
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
 NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
-
-
-class _FakeRemoteCache:
-    """In-memory RemoteCache implementation for offline unit tests."""
-
-    def __init__(self) -> None:
-        self.store: dict[str, bytes] = {}
-        self.downloads = 0
-        self.uploads = 0
-
-    def download(self, key: str, dest_path: Path) -> bool:
-        self.downloads += 1
-        data = self.store.get(key)
-        if data is None:
-            return False
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(data)
-        return True
-
-    def upload(self, key: str, src_path: Path) -> bool:
-        self.uploads += 1
-        self.store[key] = src_path.read_bytes()
-        return True
 
 
 class TestConfigAndUtils(unittest.TestCase):
@@ -137,62 +112,6 @@ class TestConfigAndUtils(unittest.TestCase):
         self.assertIn("epoch finished", buf.getvalue())
 
 
-class TestStepCache(unittest.TestCase):
-    def test_cache_key_changes_with_params_and_source_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src_file = Path(tmpdir) / "step.py"
-            src_file.write_text("x = 1\n", encoding="utf-8")
-
-            key1 = compute_cache_key("prep", {"a": 1, "b": 2}, source_files=[src_file])
-            key2 = compute_cache_key("prep", {"b": 2, "a": 1}, source_files=[src_file])
-            self.assertEqual(key1, key2)
-
-            key_diff_param = compute_cache_key("prep", {"a": 2, "b": 2}, source_files=[src_file])
-            self.assertNotEqual(key1, key_diff_param)
-
-            src_file.write_text("x = 2\n", encoding="utf-8")
-            key_diff_src = compute_cache_key("prep", {"a": 1, "b": 2}, source_files=[src_file])
-            self.assertNotEqual(key1, key_diff_src)
-
-    def test_local_hit_miss_force_and_clear(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache_dir = Path(tmpdir) / ".cache"
-            calls = 0
-
-            def compute() -> dict[str, int]:
-                nonlocal calls
-                calls += 1
-                return {"value": 42, "call": calls}
-
-            res1 = cached_step("demo", {"seed": 1}, compute, cache_dir=cache_dir)
-            res2 = cached_step("demo", {"seed": 1}, compute, cache_dir=cache_dir)
-            self.assertEqual(calls, 1)
-            self.assertEqual(res1, res2)
-
-            res3 = cached_step("demo", {"seed": 1}, compute, cache_dir=cache_dir, force_recompute=True)
-            self.assertEqual(calls, 2)
-            self.assertEqual(res3["call"], 2)
-
-            self.assertEqual(clear_cache(cache_dir, step_prefix="demo"), 1)
-            self.assertEqual(clear_cache(cache_dir), 0)
-
-    def test_remote_cache_sync(self) -> None:
-        remote = _FakeRemoteCache()
-        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
-            calls = 0
-
-            def compute() -> dict[str, str]:
-                nonlocal calls
-                calls += 1
-                return {"summary": "ok"}
-
-            out1 = cached_step("step", {"k": 1}, compute, cache_dir=tmp1, remote=remote)
-            out2 = cached_step("step", {"k": 1}, compute, cache_dir=tmp2, remote=remote)
-            self.assertEqual(calls, 1)
-            self.assertEqual(remote.uploads, 1)
-            self.assertEqual(out1, out2)
-
-
 @unittest.skipUnless(TORCH_AVAILABLE and NUMPY_AVAILABLE, "PyTorch/NumPy not installed in this local environment")
 class TestPoseModules(unittest.TestCase):
     def test_heatmap_encoding_and_decoding_roundtrip(self) -> None:
@@ -240,6 +159,42 @@ class TestPoseModules(unittest.TestCase):
         self.assertEqual(tuple(out_deep.shape), (2, 13, 64, 64))
         self.assertEqual(deep.stride, 4)
         self.assertGreater(count_conv_layers(deep), 40)
+
+        toy_128 = ToyUNet(n_up=3)
+        out_128 = toy_128(x)
+        self.assertEqual(tuple(out_128.shape), (2, 13, 128, 128))
+        self.assertEqual(toy_128.stride, 2)
+
+    def test_subpixel_decode_ensemble_and_per_joint(self) -> None:
+        import torch
+        from torch.utils.data import DataLoader, TensorDataset
+        from src.model import ToyUNet
+        from src.train import decode, evaluate_ensemble, evaluate_per_joint_pck
+
+        hm = torch.zeros(1, 13, 16, 16)
+        hm[0, :, 8, 8] = 1.0
+        hm[0, :, 8, 9] = 0.6
+        hm[0, :, 8, 7] = 0.2
+        xy_std = decode(hm, stride=4, subpixel=False)
+        xy_sub = decode(hm, stride=4, subpixel=True)
+        self.assertAlmostEqual(float(xy_std[0, 0, 0].item()), 32.0, places=5)
+        self.assertAlmostEqual(float(xy_sub[0, 0, 0].item()), 33.0, places=5)
+
+        imgs = torch.zeros(2, 3, 64, 64)
+        hms = torch.zeros(2, 13, 16, 16)
+        masks = torch.ones(2, 13)
+        xys = torch.full((2, 13, 2), 32.0)
+        refs = torch.full((2,), 40.0)
+        loader = DataLoader(TensorDataset(imgs, hms, masks, xys, refs), batch_size=2)
+
+        models = [ToyUNet(widths=(4, 8, 16, 16, 16), n_up=2), ToyUNet(widths=(4, 8, 16, 16, 16), n_up=2)]
+        ens_res = evaluate_ensemble(models, loader, subpixel=True, show_progress=False)
+        self.assertEqual(ens_res["n_models"], 2)
+        self.assertIn("pck@0.2", ens_res)
+
+        pj = evaluate_per_joint_pck(models, loader, subpixel=True, show_progress=False)
+        self.assertEqual(len(pj["joint_names"]), 13)
+        self.assertEqual(len(pj["pck@0.2"]), 13)
 
     def test_early_stopping_restores_best_state(self) -> None:
         import torch

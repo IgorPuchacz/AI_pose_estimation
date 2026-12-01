@@ -615,3 +615,93 @@ def plot_augmentation_comparison(
         ax.legend(fontsize=8)
 
     return _finalize_figure(plt, fig, show=show, save_path=save_path)
+
+
+def plot_per_joint_pck(
+    per_joint: Mapping[str, Any],
+    *,
+    title: str = "Per-Joint Validation PCK",
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> Any:
+    """Plot grouped bar chart of per-joint PCK@0.2 and PCK@0.1 across all 13 joints."""
+    plt = _import_pyplot()
+    if plt is None:
+        return None
+
+    import numpy as np
+
+    names = list(per_joint["joint_names"])
+    x = np.arange(len(names))
+    fig, ax = plt.subplots(figsize=(12, 4.4))
+
+    has_02 = "pck@0.2" in per_joint
+    has_01 = "pck@0.1" in per_joint
+    width = 0.38 if (has_02 and has_01) else 0.6
+
+    if has_02:
+        offset = -width / 2 if has_01 else 0.0
+        vals = [v * 100.0 for v in per_joint["pck@0.2"]]
+        ax.bar(x + offset, vals, width=width, label="PCK@0.2", color="steelblue")
+    if has_01:
+        offset = width / 2 if has_02 else 0.0
+        vals = [v * 100.0 for v in per_joint["pck@0.1"]]
+        ax.bar(x + offset, vals, width=width, label="PCK@0.1", color="coral")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(names, rotation=45, ha="right")
+    ax.set_ylim(0, 105)
+    ax.set_ylabel("PCK (%)")
+    ax.set_title(title)
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend()
+    return _finalize_figure(plt, fig, show=show, save_path=save_path)
+
+
+def plot_prediction_examples(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    n_best: int = 4,
+    n_worst: int = 4,
+    title: str = "Validation Predictions: Best (top) vs. Worst (bottom)",
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> Any:
+    """Plot GT joints (green circles) vs. predicted joints (red crosses) for best and worst frames."""
+    plt = _import_pyplot()
+    if plt is None or not records:
+        return None
+
+    best = list(records[: min(n_best, len(records))])
+    worst = list(records[-min(n_worst, len(records)) :])[::-1]
+    ncols = max(len(best), len(worst), 1)
+
+    fig, axes = plt.subplots(2, ncols, figsize=(3.8 * ncols, 7.6), squeeze=False)
+    for row_idx, (group, tag) in enumerate(((best, "Best"), (worst, "Worst"))):
+        for col_idx in range(ncols):
+            ax = axes[row_idx, col_idx]
+            if col_idx >= len(group):
+                ax.axis("off")
+                continue
+            rec = group[col_idx]
+            img = denormalise(rec["img"]).permute(1, 2, 0).numpy()
+            gt = rec["gt_xy"].numpy()
+            pred = rec["pred_xy"].numpy()
+            vis = rec["mask"].numpy() > 0
+
+            ax.imshow(img)
+            ax.scatter(gt[vis, 0], gt[vis, 1], c="lime", s=36, edgecolors="black", linewidths=0.7, label="GT")
+            ax.scatter(pred[vis, 0], pred[vis, 1], c="red", marker="x", s=42, linewidths=1.5, label="Pred")
+            for j in range(len(vis)):
+                if vis[j]:
+                    ax.plot([gt[j, 0], pred[j, 0]], [gt[j, 1], pred[j, 1]], color="yellow", lw=0.8, alpha=0.75)
+            ax.set_title(
+                f"{tag} #{col_idx + 1} (idx={rec['idx']})\nPCK@0.2={rec['pck02'] * 100:.0f}% | err={rec['mean_norm_err']:.2f}",
+                fontsize=8.5,
+            )
+            ax.axis("off")
+            if row_idx == 0 and col_idx == 0:
+                ax.legend(loc="lower right", fontsize=7.5)
+
+    fig.suptitle(title, fontsize=12)
+    return _finalize_figure(plt, fig, show=show, save_path=save_path)

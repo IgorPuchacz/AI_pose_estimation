@@ -280,3 +280,13 @@ def resolve_run_dir(
     if is_colab() and Path("/content/drive/MyDrive").exists():
         return ensure_dir(colab_dir)
     return ensure_dir(os.environ.get("PENN_RUN_DIR", local_dir))
+
+
+def load_state_dict_safe(path: str | Path, device: Any = "cpu") -> dict[str, Any]:
+    """Load a PyTorch state_dict cleanly across PyTorch versions (`weights_only` safe)."""
+    import torch
+
+    try:
+        return torch.load(path, map_location=device, weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location=device)

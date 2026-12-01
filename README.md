@@ -16,7 +16,6 @@ colab-team-workflow/
 ├── README.md
 ├── src/
 │   ├── __init__.py               # Public API exports
-│   ├── cache.py                  # Step cache (.cache/ + optional GitHub Releases)
 │   ├── config.py                 # DatasetConfig, ModelConfig, AugmentConfig, TrainConfig
 │   ├── data.py                   # Penn Action dataset, Gaussian heatmaps, AugPoseDataset
 │   ├── diagnostics.py            # Label/split audits + activation & gradient flow hooks

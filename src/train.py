@@ -31,11 +31,36 @@ def heatmap_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -
     return (((pred - target) ** 2) * m).sum() / (m.sum() * hw).clamp(min=1)
 
 
-def decode(hm: torch.Tensor, stride: int) -> torch.Tensor:
-    """Decode `(B, J, H, W)` heatmaps into `(B, J, 2)` input-pixel `(x, y)` coordinates via argmax."""
-    _, _, _, w = hm.shape
+def decode(hm: torch.Tensor, stride: int, *, subpixel: bool = False) -> torch.Tensor:
+    """Decode `(B, J, H, W)` heatmaps into `(B, J, 2)` input-pixel `(x, y)` coordinates.
+
+    When `subpixel=True`, applies a 0.25-pixel shift toward the higher neighbor along x and y
+    (classic Newell/SimpleBaseline peak refinement) to reduce grid quantization error.
+    """
+    b, j, h, w = hm.shape
     idx = hm.flatten(2).argmax(-1)
-    return torch.stack([(idx % w).float(), (idx // w).float()], dim=-1) * stride
+    xs = (idx % w).float()
+    ys = (idx // w).float()
+
+    if subpixel and h > 2 and w > 2:
+        ix = idx % w
+        iy = idx // w
+        batch_idx = torch.arange(b, device=hm.device)[:, None].expand(b, j)
+        joint_idx = torch.arange(j, device=hm.device)[None, :].expand(b, j)
+
+        x_left = (ix - 1).clamp(min=0)
+        x_right = (ix + 1).clamp(max=w - 1)
+        y_up = (iy - 1).clamp(min=0)
+        y_down = (iy + 1).clamp(max=h - 1)
+
+        dx = torch.sign(hm[batch_idx, joint_idx, iy, x_right] - hm[batch_idx, joint_idx, iy, x_left]) * 0.25
+        dy = torch.sign(hm[batch_idx, joint_idx, y_down, ix] - hm[batch_idx, joint_idx, y_up, ix]) * 0.25
+        interior_x = (ix > 0) & (ix < w - 1)
+        interior_y = (iy > 0) & (iy < h - 1)
+        xs = xs + torch.where(interior_x, dx, torch.zeros_like(dx))
+        ys = ys + torch.where(interior_y, dy, torch.zeros_like(dy))
+
+    return torch.stack([xs, ys], dim=-1) * stride
 
 
 def pck_counts(
@@ -60,6 +85,7 @@ def evaluate(
     loader: DataLoader,
     *,
     alphas: Sequence[float] = (0.2, 0.1),
+    subpixel: bool = False,
     device: torch.device | str | None = None,
     verbose: bool = False,
     show_progress: bool = True,
@@ -84,7 +110,7 @@ def evaluate(
             loss_sum += heatmap_loss(out, hm, mask).item()
             n_batches += 1
 
-            pred = decode(out, model.stride)
+            pred = decode(out, model.stride, subpixel=subpixel)
             for a in alphas:
                 c, t = pck_counts(pred, xy, mask, ref, a)
                 correct[a] += c
@@ -96,6 +122,165 @@ def evaluate(
         res[f"correct@{a}"] = correct[a]
         res[f"total@{a}"] = total[a]
     return res
+
+
+def _as_model_list(model_or_models: nn.Module | Sequence[nn.Module]) -> list[nn.Module]:
+    if isinstance(model_or_models, nn.Module):
+        return [model_or_models]
+    models = list(model_or_models)
+    if not models:
+        raise ValueError("At least one model is required")
+    return models
+
+
+@torch.no_grad()
+def evaluate_ensemble(
+    models: Sequence[nn.Module],
+    loader: DataLoader,
+    *,
+    alphas: Sequence[float] = (0.2, 0.1),
+    subpixel: bool = False,
+    device: torch.device | str | None = None,
+    show_progress: bool = True,
+    desc: str = "Evaluating ensemble",
+) -> dict[str, Any]:
+    """Evaluate a heatmap-averaging ensemble of models on `loader`."""
+    model_list = _as_model_list(models)
+    dev = torch.device(device) if device is not None else next(model_list[0].parameters()).device
+    stride = model_list[0].stride
+    for m in model_list:
+        m.eval()
+
+    loss_sum, n_batches = 0.0, 0
+    correct = {a: 0 for a in alphas}
+    total = {a: 0 for a in alphas}
+
+    with progress(loader, desc=desc, unit="batch", leave=False, disable=not show_progress) as bar:
+        for img, hm, mask, xy, ref in bar:
+            img, hm, mask, xy, ref = (t.to(dev, non_blocking=True) for t in (img, hm, mask, xy, ref))
+            out_avg = sum(m(img) for m in model_list) / len(model_list)
+
+            loss_sum += heatmap_loss(out_avg, hm, mask).item()
+            n_batches += 1
+
+            pred = decode(out_avg, stride, subpixel=subpixel)
+            for a in alphas:
+                c, t = pck_counts(pred, xy, mask, ref, a)
+                correct[a] += c
+                total[a] += t
+
+    res: dict[str, Any] = {"loss": loss_sum / max(n_batches, 1), "n_models": len(model_list)}
+    for a in alphas:
+        res[f"pck@{a}"] = correct[a] / max(total[a], 1)
+        res[f"correct@{a}"] = correct[a]
+        res[f"total@{a}"] = total[a]
+    return res
+
+
+@torch.no_grad()
+def evaluate_per_joint_pck(
+    model_or_models: nn.Module | Sequence[nn.Module],
+    loader: DataLoader,
+    *,
+    alphas: Sequence[float] = (0.2, 0.1),
+    subpixel: bool = False,
+    device: torch.device | str | None = None,
+    show_progress: bool = True,
+) -> dict[str, Any]:
+    """Compute per-joint PCK@alpha across all 13 Penn Action joints for a model or ensemble."""
+    from src.data import JOINT_NAMES
+
+    model_list = _as_model_list(model_or_models)
+    dev = torch.device(device) if device is not None else next(model_list[0].parameters()).device
+    stride = model_list[0].stride
+    for m in model_list:
+        m.eval()
+
+    n_joints = len(JOINT_NAMES)
+    correct = {a: np.zeros(n_joints, dtype=np.int64) for a in alphas}
+    total = {a: np.zeros(n_joints, dtype=np.int64) for a in alphas}
+
+    with progress(loader, desc="Per-joint PCK", unit="batch", leave=False, disable=not show_progress) as bar:
+        for img, _, mask, xy, ref in bar:
+            img, mask, xy, ref = (t.to(dev, non_blocking=True) for t in (img, mask, xy, ref))
+            out = sum(m(img) for m in model_list) / len(model_list)
+            pred = decode(out, stride, subpixel=subpixel)
+
+            valid = torch.isfinite(ref)
+            m_valid = (mask > 0) & valid[:, None]
+            ref_safe = torch.where(valid, ref, torch.ones_like(ref))
+            dist = (pred - xy).norm(dim=-1)
+
+            tot_batch = m_valid.sum(dim=0).cpu().numpy()
+            for a in alphas:
+                c_batch = ((dist <= a * ref_safe[:, None]) & m_valid).sum(dim=0).cpu().numpy()
+                correct[a] += c_batch
+                total[a] += tot_batch
+
+    result: dict[str, Any] = {"joint_names": list(JOINT_NAMES)}
+    for a in alphas:
+        rates = correct[a] / np.maximum(total[a], 1)
+        result[f"pck@{a}"] = rates.tolist()
+        result[f"total@{a}"] = total[a].tolist()
+
+    print("=" * 60)
+    print("PER-JOINT PCK BREAKDOWN")
+    print("=" * 60)
+    print(f"  {'Joint':<12}" + "".join(f" {'PCK@' + str(a):>10}" for a in alphas) + f" {'Count':>8}")
+    print("-" * 60)
+    for j, name in enumerate(JOINT_NAMES):
+        cols = "".join(f" {result[f'pck@{a}'][j] * 100:9.1f}%" for a in alphas)
+        print(f"  {name:<12}{cols} {total[alphas[0]][j]:8d}")
+    print("=" * 60)
+    return result
+
+
+@torch.no_grad()
+def collect_frame_predictions(
+    model_or_models: nn.Module | Sequence[nn.Module],
+    dataset,
+    *,
+    max_samples: int | None = None,
+    subpixel: bool = False,
+    device: torch.device | str | None = None,
+    show_progress: bool = True,
+) -> list[dict[str, Any]]:
+    """Run inference on `dataset` and return per-frame records sorted by mean normalized error."""
+    model_list = _as_model_list(model_or_models)
+    dev = torch.device(device) if device is not None else next(model_list[0].parameters()).device
+    stride = model_list[0].stride
+    for m in model_list:
+        m.eval()
+
+    n_items = len(dataset) if max_samples is None else min(len(dataset), max_samples)
+    records: list[dict[str, Any]] = []
+
+    with progress(range(n_items), desc="Collecting val predictions", unit="frame", leave=False, disable=not show_progress) as bar:
+        for i in bar:
+            img, _, mask, xy, ref = dataset[i]
+            ref_val = float(ref.item())
+            if not math.isfinite(ref_val) or float(mask.sum().item()) == 0:
+                continue
+            out = sum(m(img.unsqueeze(0).to(dev)) for m in model_list) / len(model_list)
+            pred_xy = decode(out, stride, subpixel=subpixel)[0].cpu()
+            vis = mask > 0
+            norm_err = ((pred_xy - xy).norm(dim=-1)[vis] / ref_val).mean().item()
+            pck02 = float((((pred_xy - xy).norm(dim=-1)[vis] <= 0.2 * ref_val).float().mean().item()))
+            records.append(
+                {
+                    "idx": i,
+                    "img": img.cpu(),
+                    "gt_xy": xy.cpu(),
+                    "pred_xy": pred_xy,
+                    "mask": mask.cpu(),
+                    "ref": ref_val,
+                    "mean_norm_err": norm_err,
+                    "pck02": pck02,
+                }
+            )
+
+    records.sort(key=lambda r: r["mean_norm_err"])
+    return records
 
 
 @torch.no_grad()
@@ -487,6 +672,7 @@ class ExperimentTracker:
             best_epoch=("best_epoch", "mean"),
             pck02_mean=("pck02", "mean"),
             pck02_std=("pck02", "std"),
+            pck01_mean=("pck01", "mean"),
             val_loss_mean=("val_loss", "mean"),
             runtime_s=("runtime_s", "mean"),
         )

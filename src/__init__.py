@@ -1,11 +1,11 @@
 """Modular Penn Action 2D Human Pose Estimation package orchestrated from thin notebooks."""
 
-from src.cache import clear_cache
 from src.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig
 from src.utils import (
     ensure_dir,
     get_device_info,
     is_colab,
+    load_state_dict_safe,
     log_progress,
     mount_google_drive,
     prepare_penn_action_dataset,
@@ -29,7 +29,9 @@ from src.viz import (
     plot_joint_visibility,
     plot_lr_sweep,
     plot_network_diagnostics,
+    plot_per_joint_pck,
     plot_pose_samples,
+    plot_prediction_examples,
     plot_range_tests,
     plot_run,
     plot_warmup_rescue,
@@ -41,7 +43,6 @@ __all__ = [
     "ModelConfig",
     "TrainConfig",
     "build_model",
-    "clear_cache",
     "denormalise",
     "ensure_dir",
     "format_dataset_summary",
@@ -51,6 +52,7 @@ __all__ = [
     "format_multiseed_summary",
     "get_device_info",
     "is_colab",
+    "load_state_dict_safe",
     "log_progress",
     "mount_google_drive",
     "plot_annotated_frame_and_heatmaps",
@@ -62,7 +64,9 @@ __all__ = [
     "plot_joint_visibility",
     "plot_lr_sweep",
     "plot_network_diagnostics",
+    "plot_per_joint_pck",
     "plot_pose_samples",
+    "plot_prediction_examples",
     "plot_range_tests",
     "plot_run",
     "plot_warmup_rescue",
