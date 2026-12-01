@@ -11,6 +11,11 @@ DEFAULT_ARCHIVE_CANDIDATES: tuple[str, ...] = (
     "/content/drive/MyDrive/Penn_Action.tar.gz",
 )
 
+DEFAULT_DRIVE_PROJECT_CANDIDATES: tuple[str, ...] = (
+    "/content/drive/MyDrive/pennaction_project",
+    "/content/drive/MyDrive/PennAction_Project",
+)
+
 VALID_ARCHS = ("toy_unet", "deep_unet")
 VALID_INITS = ("default", "small", "kaiming")
 VALID_OPTIMIZERS = ("adam", "adamw", "sgd", "momentum")
@@ -37,7 +42,7 @@ class DatasetConfig:
     num_workers: int = 2
     pin_memory: bool = True
     archive_candidates: tuple[str, ...] = DEFAULT_ARCHIVE_CANDIDATES
-    run_dir: str = "/content/drive/MyDrive/PennAction_Project/runs"
+    run_dir: str = "/content/drive/MyDrive/pennaction_project/runs"
 
     def __post_init__(self) -> None:
         self.archive_candidates = tuple(self.archive_candidates)

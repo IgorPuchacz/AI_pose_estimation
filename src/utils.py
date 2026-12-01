@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from src.config import DEFAULT_ARCHIVE_CANDIDATES
+from src.config import DEFAULT_ARCHIVE_CANDIDATES, DEFAULT_DRIVE_PROJECT_CANDIDATES
 
 
 class _DummyProgress:
@@ -154,14 +154,17 @@ def ensure_dir(path: str | Path) -> Path:
 
 
 def mount_google_drive(mount_point: str = "/content/drive") -> Path | None:
-    """Mount Google Drive when running in Colab; returns None locally."""
+    """Mount Google Drive when running in Colab (no-op if already mounted); returns None locally."""
     if not is_colab():
         print("[env] Not running in Google Colab; skipping Drive mount.")
         return None
+    mount_path = Path(mount_point)
+    if (mount_path / "MyDrive").exists():
+        return mount_path
     from google.colab import drive
 
     drive.mount(mount_point)
-    return Path(mount_point)
+    return mount_path
 
 
 def _copy_file_with_progress(
@@ -273,13 +276,76 @@ def prepare_penn_action_dataset(
 
 
 def resolve_run_dir(
-    colab_dir: str = "/content/drive/MyDrive/PennAction_Project/runs",
+    colab_dir: str | None = None,
     local_dir: str = "outputs/runs",
+    project_candidates: Sequence[str | Path] = DEFAULT_DRIVE_PROJECT_CANDIDATES,
 ) -> Path:
     """Select Google Drive run directory in Colab (if mounted) or local outputs/runs."""
     if is_colab() and Path("/content/drive/MyDrive").exists():
-        return ensure_dir(colab_dir)
+        if colab_dir is not None:
+            return ensure_dir(colab_dir)
+        project_dir = next((Path(p) for p in project_candidates if Path(p).is_dir()), None)
+        if project_dir is not None:
+            return ensure_dir(project_dir / "runs")
+        return ensure_dir(Path(project_candidates[0]) / "runs")
     return ensure_dir(os.environ.get("PENN_RUN_DIR", local_dir))
+
+
+def verify_drive_project_dir(
+    project_candidates: Sequence[str | Path] = DEFAULT_DRIVE_PROJECT_CANDIDATES,
+    *,
+    mydrive_root: str | Path = "/content/drive/MyDrive",
+    require_in_colab: bool = True,
+    require_runs_dir: bool = False,
+) -> Path | None:
+    """Fail fast if the shared `pennaction_project` Drive folder is missing, and report `runs/` contents.
+
+    Returns the resolved `runs/` directory Path in Colab (or when `project_candidates` exist),
+    or `None` when running locally without Google Drive mounted.
+    """
+    mydrive = Path(mydrive_root)
+    if not is_colab() and not mydrive.exists():
+        print("[drive] Local runtime — skipping Google Drive shortcut check.")
+        return None
+
+    if require_in_colab and not mydrive.exists():
+        raise FileNotFoundError(
+            f"Google Drive is not mounted at '{mydrive}'. Call mount_google_drive() first."
+        )
+
+    project_dir = next((Path(p) for p in project_candidates if Path(p).is_dir()), None)
+    if project_dir is None:
+        visible = []
+        if mydrive.exists():
+            visible = sorted(p.name for p in mydrive.iterdir())[:25]
+        raise FileNotFoundError(
+            "Cannot find 'pennaction_project' in Google Drive ('MyDrive'). "
+            "If the folder was shared with you, open Google Drive -> 'Shared with me' -> "
+            "right-click 'pennaction_project' -> Organize -> Add shortcut to Drive -> My Drive.\n"
+            f"Checked: {[str(p) for p in project_candidates]}\n"
+            f"Visible in MyDrive: {visible}"
+        )
+
+    runs_dir = project_dir / "runs"
+    if require_runs_dir and not runs_dir.is_dir():
+        raise FileNotFoundError(
+            f"Found '{project_dir}', but expected subfolder '{runs_dir}' does not exist."
+        )
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    files = [p for p in runs_dir.iterdir() if p.is_file()]
+    n_json = sum(1 for p in files if p.suffix == ".json")
+    n_pt = sum(1 for p in files if p.suffix == ".pt")
+    has_csv = (runs_dir / "experiment_log.csv").is_file()
+
+    print("=" * 60)
+    print("GOOGLE DRIVE PROJECT CHECK")
+    print("=" * 60)
+    print(f"  Project folder    : {project_dir}")
+    print(f"  Runs folder       : {runs_dir}")
+    print(f"  Files in runs/    : {len(files)} total ({n_json} .json, {n_pt} .pt, log_csv={has_csv})")
+    print("=" * 60)
+    return runs_dir
 
 
 def load_state_dict_safe(path: str | Path, device: Any = "cpu") -> dict[str, Any]:

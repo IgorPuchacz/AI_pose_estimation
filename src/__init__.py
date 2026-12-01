@@ -12,6 +12,7 @@ from src.utils import (
     progress,
     resolve_run_dir,
     set_seed,
+    verify_drive_project_dir,
 )
 from src.viz import (
     denormalise,
@@ -75,6 +76,7 @@ __all__ = [
     "progress",
     "resolve_run_dir",
     "set_seed",
+    "verify_drive_project_dir",
 ]
 
 

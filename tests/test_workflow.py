@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -13,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig  # noqa: E402
-from src.utils import ensure_dir, get_device_info, is_colab, log_progress, progress, set_seed  # noqa: E402
+from src.utils import ensure_dir, get_device_info, is_colab, log_progress, progress, set_seed, verify_drive_project_dir  # noqa: E402
 from src.viz import format_device_summary, format_eval_summary  # noqa: E402
 
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
@@ -110,6 +111,28 @@ class TestConfigAndUtils(unittest.TestCase):
         with redirect_stdout(buf):
             log_progress("epoch finished")
         self.assertIn("epoch finished", buf.getvalue())
+
+    def test_verify_drive_project_dir_validation_and_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mydrive = Path(tmpdir) / "MyDrive"
+            mydrive.mkdir()
+            missing_cand = mydrive / "pennaction_project"
+
+            with self.assertRaises(FileNotFoundError):
+                verify_drive_project_dir([missing_cand], mydrive_root=mydrive, require_in_colab=True)
+
+            runs_dir = missing_cand / "runs"
+            runs_dir.mkdir(parents=True)
+            (runs_dir / "baseline_s0.json").write_text("{}", encoding="utf-8")
+            (runs_dir / "baseline_s0.pt").write_bytes(b"pt")
+            (runs_dir / "experiment_log.csv").write_text("name\n", encoding="utf-8")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                resolved = verify_drive_project_dir([missing_cand], mydrive_root=mydrive, require_in_colab=True)
+            self.assertEqual(resolved, runs_dir)
+            out = buf.getvalue()
+            self.assertIn("3 total (1 .json, 1 .pt, log_csv=True)", out)
 
 
 @unittest.skipUnless(TORCH_AVAILABLE and NUMPY_AVAILABLE, "PyTorch/NumPy not installed in this local environment")
