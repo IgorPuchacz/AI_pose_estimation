@@ -255,32 +255,16 @@ class TestPoseModules(unittest.TestCase):
         self.assertTrue(stopper.step(0.3, model, epoch=2))
         self.assertEqual(stopper.best_epoch, 0)
 
-    def test_legacy_prefix_in_place_migration_and_partial_resume(self) -> None:
+    def test_partial_checkpoint_save_and_cleanup(self) -> None:
         import torch
         from torch.utils.data import DataLoader, TensorDataset
         from src.model import ToyUNet
-        from src.train import ExperimentTracker, _strip_exp_prefix
-
-        self.assertEqual(_strip_exp_prefix("07_A1_flip_50ep"), "A1_flip_50ep")
-        self.assertIsNone(_strip_exp_prefix("baseline"))
+        from src.train import ExperimentTracker
 
         with tempfile.TemporaryDirectory() as tmpdir:
             run_dir = Path(tmpdir)
-            (run_dir / "A1_flip_s0.json").write_text(
-                json.dumps({"train_loss": [0.002], "val_loss": [0.002], "val_pck@0.2": [0.85], "val_pck@0.1": [0.65]}),
-                encoding="utf-8",
-            )
-            (run_dir / "A1_flip_s0.pt").write_bytes(b"weights")
-
             tracker = ExperimentTracker(run_dir)
-            hist = tracker.load_history("07_A1_flip", seed=0)
-            self.assertIsNotNone(hist)
-            self.assertTrue((run_dir / "07_A1_flip_s0.json").exists())
-            self.assertTrue((run_dir / "07_A1_flip_s0.pt").exists())
-            self.assertFalse((run_dir / "A1_flip_s0.json").exists())
-            self.assertFalse((run_dir / "A1_flip_s0.pt").exists())
 
-            # Verify 2-epoch partial checkpoint save & final cleanup
             imgs = torch.zeros(2, 3, 64, 64)
             hms = torch.zeros(2, 13, 16, 16)
             masks = torch.ones(2, 13)

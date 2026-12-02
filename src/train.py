@@ -6,7 +6,6 @@ import copy
 import itertools
 import json
 import math
-import re
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -19,17 +18,6 @@ from torch.utils.data import DataLoader
 
 from src.model import build_model
 from src.utils import ensure_dir, get_torch_device, log_progress, progress, set_seed
-
-_PREFIX_RE = re.compile(r"^\d+_(?P<base>.+)$")
-
-
-def _strip_exp_prefix(name: str) -> str | None:
-    """Return unprefixed legacy name for `'07_A1_flip'` -> `'A1_flip'`, or None if unprefixed.
-
-    Temporary backward-compatibility helper for migrating unprefixed Drive files in place.
-    """
-    match = _PREFIX_RE.match(name)
-    return match.group("base") if match else None
 
 
 def heatmap_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -610,31 +598,8 @@ class ExperimentTracker:
         self._save_log()
         return row
 
-    def _migrate_legacy_files(self, name: str, seed: int) -> None:
-        """Temporarily accept unprefixed legacy files and rename them in place to `NN_<name>`."""
-        legacy = _strip_exp_prefix(name)
-        if not legacy:
-            return
-        renamed = False
-        for suffix in (f"_s{seed}.json", f"_s{seed}.pt", f"_s{seed}_partial.pt"):
-            new_path = self.run_dir / f"{name}{suffix}"
-            old_path = self.run_dir / f"{legacy}{suffix}"
-            if not new_path.exists() and old_path.exists():
-                old_path.rename(new_path)
-                renamed = True
-        updated_log = False
-        for rec in self.records:
-            if rec.get("name") == legacy and rec.get("seed") == seed:
-                rec["name"] = name
-                updated_log = True
-        if updated_log:
-            self._save_log()
-        if renamed:
-            log_progress(f"[migrate] renamed '{legacy}_s{seed}' -> '{name}_s{seed}'")
-
     def load_history(self, name: str, seed: int = 0) -> dict[str, Any] | None:
         """Load a saved `<name>_s<seed>.json` history if it exists, else None."""
-        self._migrate_legacy_files(name, seed)
         path = self.run_dir / f"{name}_s{seed}.json"
         if not path.exists():
             return None
@@ -643,7 +608,6 @@ class ExperimentTracker:
 
     def checkpoint_path(self, name: str, seed: int = 0) -> Path:
         """Return the checkpoint path for `(name, seed)`."""
-        self._migrate_legacy_files(name, seed)
         return self.run_dir / f"{name}_s{seed}.pt"
 
     def partial_checkpoint_path(self, name: str, seed: int = 0) -> Path:
@@ -675,7 +639,6 @@ class ExperimentTracker:
         **extra: Any,
     ) -> dict[str, Any]:
         """Run (or resume from disk) a single experiment, saving history JSON, `.pt` weights, and CSV row."""
-        self._migrate_legacy_files(name, seed)
         config: dict[str, Any] = {
             "lr": lr,
             "epochs": epochs,
@@ -825,12 +788,6 @@ def range_test(
     steps = num_steps or (5 * len(train_loader))
     run_name = name or f"range_{optimizer}"
     cache_file = run_path / f"{run_name}_s{seed}.json"
-    legacy = _strip_exp_prefix(run_name)
-    if not cache_file.exists() and legacy:
-        legacy_file = run_path / f"{legacy}_s{seed}.json"
-        if legacy_file.exists():
-            legacy_file.rename(cache_file)
-            log_progress(f"[migrate] renamed '{legacy}_s{seed}.json' -> '{run_name}_s{seed}.json'")
     if cache_file.exists():
         with cache_file.open("r", encoding="utf-8") as f:
             res = json.load(f)
