@@ -16,11 +16,14 @@ from src.utils import (
 )
 from src.viz import (
     denormalise,
+    display_table,
+    eval_results_table,
     format_dataset_summary,
     format_device_summary,
     format_eval_summary,
     format_meta_batch_summary,
     format_multiseed_summary,
+    per_joint_pck_table,
     plot_annotated_frame_and_heatmaps,
     plot_augmentation_comparison,
     plot_augmentation_samples,
@@ -36,6 +39,7 @@ from src.viz import (
     plot_range_tests,
     plot_run,
     plot_warmup_rescue,
+    range_test_table,
 )
 
 __all__ = [
@@ -45,7 +49,9 @@ __all__ = [
     "TrainConfig",
     "build_model",
     "denormalise",
+    "display_table",
     "ensure_dir",
+    "eval_results_table",
     "format_dataset_summary",
     "format_device_summary",
     "format_eval_summary",
@@ -56,6 +62,7 @@ __all__ = [
     "load_state_dict_safe",
     "log_progress",
     "mount_google_drive",
+    "per_joint_pck_table",
     "plot_annotated_frame_and_heatmaps",
     "plot_augmentation_comparison",
     "plot_augmentation_samples",
@@ -74,6 +81,7 @@ __all__ = [
     "prepare_penn_action_data",
     "prepare_penn_action_dataset",
     "progress",
+    "range_test_table",
     "resolve_run_dir",
     "set_seed",
     "verify_drive_project_dir",

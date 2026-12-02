@@ -705,3 +705,84 @@ def plot_prediction_examples(
 
     fig.suptitle(title, fontsize=12)
     return _finalize_figure(plt, fig, show=show, save_path=save_path)
+
+
+def display_table(table: Any, *, title: str | None = None) -> Any:
+    """Render a pandas DataFrame (or list of row dicts) as a clean notebook table."""
+    if title:
+        print(f"\n{title}")
+    try:
+        import pandas as pd
+
+        df = table if isinstance(table, pd.DataFrame) else pd.DataFrame(table)
+    except ImportError:
+        print(table)
+        return table
+
+    try:
+        from IPython.display import display
+
+        display(df)
+    except ImportError:
+        print(df.to_string())
+    return df
+
+
+def eval_results_table(
+    named_results: Mapping[str, Mapping[str, Any]],
+    *,
+    title: str | None = "Evaluation Summary",
+    show: bool = True,
+) -> Any:
+    """Format one or more `evaluate()` / `evaluate_ensemble()` dicts as a clean table."""
+    rows = []
+    for label, res in named_results.items():
+        row: dict[str, Any] = {"Variant": label, "Val Loss": round(float(res["loss"]), 5)}
+        for key in sorted(k for k in res if k.startswith("pck@")):
+            alpha = key.split("@", 1)[1]
+            row[f"PCK@{alpha} (%)"] = round(float(res[key]) * 100.0, 2)
+        rows.append(row)
+    return display_table(rows, title=title) if show else rows
+
+
+def per_joint_pck_table(
+    per_joint: Mapping[str, Any],
+    *,
+    title: str | None = "Per-Joint Validation PCK",
+    show: bool = True,
+) -> Any:
+    """Format `evaluate_per_joint_pck()` output as a clean 13-row table."""
+    names = list(per_joint["joint_names"])
+    alphas = sorted(k.split("@", 1)[1] for k in per_joint if k.startswith("pck@"))
+    first_alpha = alphas[0] if alphas else "0.2"
+    rows = []
+    for j, name in enumerate(names):
+        row: dict[str, Any] = {"Joint": name}
+        for a in alphas:
+            row[f"PCK@{a} (%)"] = round(float(per_joint[f"pck@{a}"][j]) * 100.0, 1)
+        if f"total@{first_alpha}" in per_joint:
+            row["Count"] = int(per_joint[f"total@{first_alpha}"][j])
+        rows.append(row)
+    return display_table(rows, title=title) if show else rows
+
+
+def range_test_table(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    title: str | None = "LR Range Test Summary",
+    show: bool = True,
+) -> Any:
+    """Format `range_test()` results as a clean summary table."""
+    rows = []
+    for r in results:
+        rows.append(
+            {
+                "Optimizer": r["optimizer"],
+                "Min Loss": round(float(r["min_loss"]), 5),
+                "LR at Min": f"{r['lr_at_min']:.1e}",
+                "LR Failure": f"{r['lr_failure']:.1e}" if r.get("lr_failure") else "not reached",
+                "Learned": bool(r["learned"]),
+                "Steps": len(r["lr"]),
+            }
+        )
+    return display_table(rows, title=title) if show else rows

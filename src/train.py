@@ -6,6 +6,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -18,6 +19,17 @@ from torch.utils.data import DataLoader
 
 from src.model import build_model
 from src.utils import ensure_dir, get_torch_device, log_progress, progress, set_seed
+
+_PREFIX_RE = re.compile(r"^\d+_(?P<base>.+)$")
+
+
+def _strip_exp_prefix(name: str) -> str | None:
+    """Return unprefixed legacy name for `'07_A1_flip'` -> `'A1_flip'`, or None if unprefixed.
+
+    Temporary backward-compatibility helper for migrating unprefixed Drive files in place.
+    """
+    match = _PREFIX_RE.match(name)
+    return match.group("base") if match else None
 
 
 def heatmap_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -186,6 +198,7 @@ def evaluate_per_joint_pck(
     subpixel: bool = False,
     device: torch.device | str | None = None,
     show_progress: bool = True,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Compute per-joint PCK@alpha across all 13 Penn Action joints for a model or ensemble."""
     from src.data import JOINT_NAMES
@@ -223,15 +236,16 @@ def evaluate_per_joint_pck(
         result[f"pck@{a}"] = rates.tolist()
         result[f"total@{a}"] = total[a].tolist()
 
-    print("=" * 60)
-    print("PER-JOINT PCK BREAKDOWN")
-    print("=" * 60)
-    print(f"  {'Joint':<12}" + "".join(f" {'PCK@' + str(a):>10}" for a in alphas) + f" {'Count':>8}")
-    print("-" * 60)
-    for j, name in enumerate(JOINT_NAMES):
-        cols = "".join(f" {result[f'pck@{a}'][j] * 100:9.1f}%" for a in alphas)
-        print(f"  {name:<12}{cols} {total[alphas[0]][j]:8d}")
-    print("=" * 60)
+    if verbose:
+        print("=" * 60)
+        print("PER-JOINT PCK BREAKDOWN")
+        print("=" * 60)
+        print(f"  {'Joint':<12}" + "".join(f" {'PCK@' + str(a):>10}" for a in alphas) + f" {'Count':>8}")
+        print("-" * 60)
+        for j, name in enumerate(JOINT_NAMES):
+            cols = "".join(f" {result[f'pck@{a}'][j] * 100:9.1f}%" for a in alphas)
+            print(f"  {name:<12}{cols} {total[alphas[0]][j]:8d}")
+        print("=" * 60)
     return result
 
 
@@ -346,6 +360,42 @@ def make_optimizer(
     raise ValueError(f"Unknown optimizer: {optimizer!r}")
 
 
+def _save_partial_checkpoint(
+    path: Path,
+    *,
+    epoch: int,
+    model: nn.Module,
+    opt: torch.optim.Optimizer,
+    sched: torch.optim.lr_scheduler.LRScheduler,
+    history: dict[str, list[float]],
+    stopper: EarlyStopping | None,
+    config: dict[str, Any] | None,
+) -> None:
+    """Atomically write a rolling mid-run checkpoint so interrupted runs can resume."""
+    payload: dict[str, Any] = {
+        "epoch": epoch,
+        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "optimizer_state_dict": opt.state_dict(),
+        "scheduler_state_dict": sched.state_dict(),
+        "history": history,
+        "config": config,
+    }
+    if stopper is not None:
+        payload["stopper"] = {
+            "best": stopper.best,
+            "best_epoch": stopper.best_epoch,
+            "best_state": (
+                {k: v.detach().cpu() for k, v in stopper.best_state.items()}
+                if stopper.best_state is not None
+                else None
+            ),
+            "bad_epochs": stopper.bad_epochs,
+        }
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    tmp_path.replace(path)
+
+
 def train(
     model: nn.Module,
     train_loader: DataLoader,
@@ -363,8 +413,12 @@ def train(
     device: torch.device | str | None = None,
     desc: str | None = None,
     show_progress: bool = True,
+    log_epochs: bool = False,
+    resume_path: Path | None = None,
+    checkpoint_every: int = 5,
+    resume_config: dict[str, Any] | None = None,
 ) -> dict[str, list[float]]:
-    """Train a pose estimation model with optional linear warm-up, cosine decay, and early stopping."""
+    """Train a pose estimation model with optional warm-up, cosine decay, early stopping, and 5-epoch resume."""
     dev = torch.device(device) if device is not None else next(model.parameters()).device
     opt = make_optimizer(
         model.parameters(),
@@ -394,53 +448,62 @@ def train(
         "val_pck@0.1": [],
         "lr": [],
     }
+    start_epoch = 0
+
+    if resume_path is not None and resume_path.exists():
+        ckpt = torch.load(resume_path, map_location=dev, weights_only=False)
+        saved_cfg = ckpt.get("config")
+        if resume_config is None or saved_cfg is None or saved_cfg == resume_config:
+            model.load_state_dict(ckpt["model_state_dict"])
+            opt.load_state_dict(ckpt["optimizer_state_dict"])
+            sched.load_state_dict(ckpt["scheduler_state_dict"])
+            history = ckpt["history"]
+            start_epoch = int(ckpt["epoch"]) + 1
+            if stopper is not None and ckpt.get("stopper") is not None:
+                st = ckpt["stopper"]
+                stopper.best = st["best"]
+                stopper.best_epoch = st["best_epoch"]
+                stopper.best_state = (
+                    {k: v.to(dev) for k, v in st["best_state"].items()}
+                    if st["best_state"] is not None
+                    else None
+                )
+                stopper.bad_epochs = int(st["bad_epochs"])
+            log_progress(f"[{desc or optimizer}] resumed from epoch {start_epoch}/{epochs}")
 
     with progress(
-        range(epochs),
+        range(start_epoch, epochs),
         desc=desc or f"Train ({optimizer})",
+        total=epochs,
+        initial=start_epoch,
         unit="ep",
-        leave=True,
+        leave=False,
         disable=not show_progress,
     ) as epoch_bar:
         for ep in epoch_bar:
             model.train()
             t0, run_loss, n = time.time(), 0.0, 0
 
-            with progress(
-                train_loader,
-                desc=f"ep {ep + 1}/{epochs} [train]",
-                unit="batch",
-                leave=False,
-                disable=not show_progress,
-            ) as batch_bar:
-                for img, hm, mask, _, _ in batch_bar:
-                    img, hm, mask = (
-                        img.to(dev, non_blocking=True),
-                        hm.to(dev, non_blocking=True),
-                        mask.to(dev, non_blocking=True),
-                    )
+            for img, hm, mask, _, _ in train_loader:
+                img, hm, mask = (
+                    img.to(dev, non_blocking=True),
+                    hm.to(dev, non_blocking=True),
+                    mask.to(dev, non_blocking=True),
+                )
 
-                    out = model(img)
-                    loss = heatmap_loss(out, hm, mask)
+                out = model(img)
+                loss = heatmap_loss(out, hm, mask)
 
-                    opt.zero_grad(set_to_none=True)
-                    loss.backward()
-                    opt.step()
-                    sched.step()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+                sched.step()
 
-                    loss_val = loss.item()
-                    run_loss += loss_val
-                    n += 1
-                    batch_bar.set_postfix(loss=f"{run_loss / n:.5f}")
+                run_loss += loss.item()
+                n += 1
 
             mean_train_loss = run_loss / max(n, 1)
-            res = evaluate(
-                model,
-                val_loader,
-                device=dev,
-                show_progress=show_progress,
-                desc=f"ep {ep + 1}/{epochs} [val]",
-            )
+            res = evaluate(model, val_loader, device=dev, show_progress=False)
             history["train_loss"].append(mean_train_loss)
             history["val_loss"].append(res["loss"])
             history["val_pck@0.2"].append(res["pck@0.2"])
@@ -451,23 +514,41 @@ def train(
                 train=f"{mean_train_loss:.5f}",
                 val=f"{res['loss']:.5f}",
                 pck02=f"{res['pck@0.2'] * 100:.1f}%",
+                pck01=f"{res['pck@0.1'] * 100:.1f}%",
+                s=f"{time.time() - t0:.0f}",
             )
-            log_progress(
-                f"ep {ep + 1:02d}/{epochs} | {optimizer} lr {opt.param_groups[0]['lr']:.1e} "
-                f"| train {mean_train_loss:.5f} | val {res['loss']:.5f} "
-                f"| PCK@0.2 {res['pck@0.2'] * 100:5.1f}% | PCK@0.1 {res['pck@0.1'] * 100:5.1f}% "
-                f"| {time.time() - t0:.0f}s"
-            )
+            if log_epochs:
+                log_progress(
+                    f"ep {ep + 1:02d}/{epochs} | {optimizer} lr {opt.param_groups[0]['lr']:.1e} "
+                    f"| train {mean_train_loss:.5f} | val {res['loss']:.5f} "
+                    f"| PCK@0.2 {res['pck@0.2'] * 100:5.1f}% | PCK@0.1 {res['pck@0.1'] * 100:5.1f}% "
+                    f"| {time.time() - t0:.0f}s"
+                )
 
             if not math.isfinite(mean_train_loss):
-                log_progress("loss is NaN/inf: diverged, stopping")
+                log_progress(f"[{desc or optimizer}] loss is NaN/inf at epoch {ep + 1}: diverged, stopping")
                 break
 
-            if stopper is not None and stopper.step(res["pck@0.2"], model, ep):
-                log_progress(
-                    f"early stop after epoch {ep + 1} "
-                    f"(best epoch {stopper.best_epoch + 1}, PCK@0.2 {stopper.best * 100:.1f}%)"
+            stopped = stopper is not None and stopper.step(res["pck@0.2"], model, ep)
+            if (
+                not stopped
+                and resume_path is not None
+                and checkpoint_every > 0
+                and ((ep + 1) % checkpoint_every == 0)
+                and (ep + 1) < epochs
+            ):
+                _save_partial_checkpoint(
+                    resume_path,
+                    epoch=ep,
+                    model=model,
+                    opt=opt,
+                    sched=sched,
+                    history=history,
+                    stopper=stopper,
+                    config=resume_config,
                 )
+
+            if stopped:
                 break
 
     if stopper is not None and stopper.best_state is not None:
@@ -529,8 +610,31 @@ class ExperimentTracker:
         self._save_log()
         return row
 
+    def _migrate_legacy_files(self, name: str, seed: int) -> None:
+        """Temporarily accept unprefixed legacy files and rename them in place to `NN_<name>`."""
+        legacy = _strip_exp_prefix(name)
+        if not legacy:
+            return
+        renamed = False
+        for suffix in (f"_s{seed}.json", f"_s{seed}.pt", f"_s{seed}_partial.pt"):
+            new_path = self.run_dir / f"{name}{suffix}"
+            old_path = self.run_dir / f"{legacy}{suffix}"
+            if not new_path.exists() and old_path.exists():
+                old_path.rename(new_path)
+                renamed = True
+        updated_log = False
+        for rec in self.records:
+            if rec.get("name") == legacy and rec.get("seed") == seed:
+                rec["name"] = name
+                updated_log = True
+        if updated_log:
+            self._save_log()
+        if renamed:
+            log_progress(f"[migrate] renamed '{legacy}_s{seed}' -> '{name}_s{seed}'")
+
     def load_history(self, name: str, seed: int = 0) -> dict[str, Any] | None:
         """Load a saved `<name>_s<seed>.json` history if it exists, else None."""
+        self._migrate_legacy_files(name, seed)
         path = self.run_dir / f"{name}_s{seed}.json"
         if not path.exists():
             return None
@@ -539,7 +643,12 @@ class ExperimentTracker:
 
     def checkpoint_path(self, name: str, seed: int = 0) -> Path:
         """Return the checkpoint path for `(name, seed)`."""
+        self._migrate_legacy_files(name, seed)
         return self.run_dir / f"{name}_s{seed}.pt"
+
+    def partial_checkpoint_path(self, name: str, seed: int = 0) -> Path:
+        """Return the rolling mid-run checkpoint path for `(name, seed)`."""
+        return self.run_dir / f"{name}_s{seed}_partial.pt"
 
     def run_experiment(
         self,
@@ -561,9 +670,12 @@ class ExperimentTracker:
         model_fn: Callable[[], nn.Module] | None = None,
         device: torch.device | str | None = None,
         show_progress: bool = True,
+        log_epochs: bool = False,
+        checkpoint_every: int = 5,
         **extra: Any,
     ) -> dict[str, Any]:
         """Run (or resume from disk) a single experiment, saving history JSON, `.pt` weights, and CSV row."""
+        self._migrate_legacy_files(name, seed)
         config: dict[str, Any] = {
             "lr": lr,
             "epochs": epochs,
@@ -602,7 +714,6 @@ class ExperimentTracker:
             if not already_logged:
                 best_ep = int(np.argmax(history["val_pck@0.2"])) + 1 if history.get("val_pck@0.2") else 1
                 self.log_row(name, history, lr, epochs, seed, float("nan"), best_epoch=best_ep, **log_extra)
-            log_progress(f"[{name} | seed {seed}] loaded from disk")
             return history
 
         dev = torch.device(device) if device is not None else get_torch_device()
@@ -616,6 +727,7 @@ class ExperimentTracker:
         else:
             stopper = None
 
+        partial_path = self.partial_checkpoint_path(name, seed)
         start = time.time()
         history = train(
             model,
@@ -633,6 +745,10 @@ class ExperimentTracker:
             device=dev,
             desc=f"{name} (s{seed})",
             show_progress=show_progress,
+            log_epochs=log_epochs,
+            resume_path=partial_path,
+            checkpoint_every=checkpoint_every,
+            resume_config=config,
         )
         runtime = time.time() - start
         history["config"] = config
@@ -640,17 +756,14 @@ class ExperimentTracker:
         with path.open("w", encoding="utf-8") as f:
             json.dump(history, f)
         torch.save(model.state_dict(), self.checkpoint_path(name, seed))
+        partial_path.unlink(missing_ok=True)
 
         best_ep = (
             stopper.best_epoch + 1
             if (stopper is not None and stopper.best_epoch is not None)
             else int(np.argmax(history["val_pck@0.2"])) + 1
         )
-        row = self.log_row(name, history, lr, epochs, seed, runtime, best_epoch=best_ep, **log_extra)
-        log_progress(
-            f"[{name} | {optimizer} | seed {seed}] PCK@0.2 {row['pck02']:.1f}% "
-            f"(best {row['best_pck02']:.1f}% at epoch {best_ep}) | {runtime:.0f}s"
-        )
+        self.log_row(name, history, lr, epochs, seed, runtime, best_epoch=best_ep, **log_extra)
         return history
 
     def summarise(self, names: Sequence[str]):
@@ -712,10 +825,15 @@ def range_test(
     steps = num_steps or (5 * len(train_loader))
     run_name = name or f"range_{optimizer}"
     cache_file = run_path / f"{run_name}_s{seed}.json"
+    legacy = _strip_exp_prefix(run_name)
+    if not cache_file.exists() and legacy:
+        legacy_file = run_path / f"{legacy}_s{seed}.json"
+        if legacy_file.exists():
+            legacy_file.rename(cache_file)
+            log_progress(f"[migrate] renamed '{legacy}_s{seed}.json' -> '{run_name}_s{seed}.json'")
     if cache_file.exists():
         with cache_file.open("r", encoding="utf-8") as f:
             res = json.load(f)
-        print_range_summary(run_name, res, cached=True)
         return res
 
     dev = torch.device(device) if device is not None else get_torch_device()
@@ -782,7 +900,6 @@ def range_test(
 
     with cache_file.open("w", encoding="utf-8") as f:
         json.dump(res, f)
-    print_range_summary(run_name, res)
     return res
 
 

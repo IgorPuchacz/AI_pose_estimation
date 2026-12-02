@@ -15,7 +15,13 @@ if str(ROOT) not in sys.path:
 
 from src.config import AugmentConfig, DatasetConfig, ModelConfig, TrainConfig  # noqa: E402
 from src.utils import ensure_dir, get_device_info, is_colab, log_progress, progress, set_seed, verify_drive_project_dir  # noqa: E402
-from src.viz import format_device_summary, format_eval_summary  # noqa: E402
+from src.viz import (  # noqa: E402
+    eval_results_table,
+    format_device_summary,
+    format_eval_summary,
+    per_joint_pck_table,
+    range_test_table,
+)
 
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
 NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
@@ -134,6 +140,25 @@ class TestConfigAndUtils(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("3 total (1 .json, 1 .pt, log_csv=True)", out)
 
+    def test_table_helpers_build_rows(self) -> None:
+        eval_rows = eval_results_table({"A": {"loss": 0.0018, "pck@0.2": 0.85, "pck@0.1": 0.70}}, show=False)
+        self.assertEqual(eval_rows[0]["Variant"], "A")
+        self.assertEqual(eval_rows[0]["PCK@0.2 (%)"], 85.0)
+
+        pj_rows = per_joint_pck_table(
+            {"joint_names": ["Head", "L_Wrist"], "pck@0.2": [0.95, 0.75], "total@0.2": [100, 80]},
+            show=False,
+        )
+        self.assertEqual(len(pj_rows), 2)
+        self.assertEqual(pj_rows[0]["Joint"], "Head")
+
+        rt_rows = range_test_table(
+            [{"optimizer": "adam", "min_loss": 0.002, "lr_at_min": 1e-3, "lr_failure": 3e-3, "learned": True, "lr": [1e-4, 1e-3]}],
+            show=False,
+        )
+        self.assertEqual(rt_rows[0]["Optimizer"], "adam")
+        self.assertEqual(rt_rows[0]["Steps"], 2)
+
 
 @unittest.skipUnless(TORCH_AVAILABLE and NUMPY_AVAILABLE, "PyTorch/NumPy not installed in this local environment")
 class TestPoseModules(unittest.TestCase):
@@ -229,6 +254,52 @@ class TestPoseModules(unittest.TestCase):
         self.assertFalse(stopper.step(0.4, model, epoch=1))
         self.assertTrue(stopper.step(0.3, model, epoch=2))
         self.assertEqual(stopper.best_epoch, 0)
+
+    def test_legacy_prefix_in_place_migration_and_partial_resume(self) -> None:
+        import torch
+        from torch.utils.data import DataLoader, TensorDataset
+        from src.model import ToyUNet
+        from src.train import ExperimentTracker, _strip_exp_prefix
+
+        self.assertEqual(_strip_exp_prefix("07_A1_flip_50ep"), "A1_flip_50ep")
+        self.assertIsNone(_strip_exp_prefix("baseline"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_dir = Path(tmpdir)
+            (run_dir / "A1_flip_s0.json").write_text(
+                json.dumps({"train_loss": [0.002], "val_loss": [0.002], "val_pck@0.2": [0.85], "val_pck@0.1": [0.65]}),
+                encoding="utf-8",
+            )
+            (run_dir / "A1_flip_s0.pt").write_bytes(b"weights")
+
+            tracker = ExperimentTracker(run_dir)
+            hist = tracker.load_history("07_A1_flip", seed=0)
+            self.assertIsNotNone(hist)
+            self.assertTrue((run_dir / "07_A1_flip_s0.json").exists())
+            self.assertTrue((run_dir / "07_A1_flip_s0.pt").exists())
+            self.assertFalse((run_dir / "A1_flip_s0.json").exists())
+            self.assertFalse((run_dir / "A1_flip_s0.pt").exists())
+
+            # Verify 2-epoch partial checkpoint save & final cleanup
+            imgs = torch.zeros(2, 3, 64, 64)
+            hms = torch.zeros(2, 13, 16, 16)
+            masks = torch.ones(2, 13)
+            xys = torch.full((2, 13, 2), 32.0)
+            refs = torch.full((2,), 40.0)
+            loader = DataLoader(TensorDataset(imgs, hms, masks, xys, refs), batch_size=2)
+
+            tracker.run_experiment(
+                "99_smoke",
+                loader,
+                loader,
+                epochs=2,
+                seed=0,
+                model_fn=lambda: ToyUNet(widths=(4, 8, 16, 16, 16), n_up=2),
+                show_progress=False,
+                checkpoint_every=1,
+            )
+            self.assertTrue((run_dir / "99_smoke_s0.json").exists())
+            self.assertFalse((run_dir / "99_smoke_s0_partial.pt").exists())
 
 
 if __name__ == "__main__":
